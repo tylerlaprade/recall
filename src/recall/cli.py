@@ -51,13 +51,14 @@ from recall.search import (
 from recall.settings import Settings, load_settings
 from recall.sources.registry import SOURCES
 from recall.transcripts import PATH_DIGEST, UNIQUE_ID, Skip, transcript_exists
-from recall.values import counted, session_path, sql_count
+from recall.values import counted, first_text, session_path, sql_count
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
 MAX_NAMED_SKIPS = 10
 NO_SUCH_COMMAND = 127
+ANSWERS = {0, exits.NO_RESULTS, exits.BROKEN_INDEX, exits.DEGRADED_INDEX}
 ROOM_FOR_COPIES = 3
 
 
@@ -347,6 +348,8 @@ def search_on(host: str, args: Arguments, limit: int, settings: Settings) -> Lis
     ran = run_on(host, remote_arguments(args, limit), settings)
     if ran.exit_code == NO_SUCH_COMMAND:
         raise HostError(f"recall isn't installed there ({'; '.join(ran.lines)})")
+    if ran.exit_code not in ANSWERS:
+        raise HostError(first_text("; ".join(ran.lines), f"exit {ran.exit_code}"))
     if ran.exit_code == exits.BROKEN_INDEX:
         said, answer = ran.lines, None
     else:

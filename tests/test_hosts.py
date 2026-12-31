@@ -175,8 +175,10 @@ class OtherMachines(MachineCase):
     def test_a_machine_that_cannot_be_reached_makes_the_answer_partial(self) -> None:
         out, err, code = self.recall("distinctive", "--host", "nowhere")
         self.assertEqual(code, exits.DEGRADED_INDEX)
-        self.assertIn("could not search nowhere, so its sessions are missing", err)
-        self.assertIn("Could not resolve hostname nowhere", err)
+        self.assertIn(
+            "could not search nowhere, so its sessions are missing from these results: ssh: Could not resolve hostname nowhere\n",
+            err,
+        )
         self.assertIn("Found 1 session on this-machine", out)
 
     def test_a_machine_without_recall_makes_the_answer_partial(self) -> None:
