@@ -15,14 +15,27 @@ def names_in(place: str) -> Iterator[str]:
     yield path.name.partition(".")[0]
 
 
+def notes_in(folder: Path) -> list[Path]:
+    try:
+        return sorted(folder.iterdir())
+    except OSError:
+        return []
+
+
+def text_of(note: Path) -> str:
+    try:
+        return note.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError as error:
+        return f"cannot read this note: {error}"
+
+
 def notes_on(folders: Mapping[str, Path], *places: str) -> Iterator[str]:
     names = {name for place in places for name in names_in(place)}
     for label, folder in folders.items():
-        for note in sorted(folder.iterdir()) if folder.is_dir() else ():
+        for note in notes_in(folder):
             if note.is_file() and any(
                 name == note.name
                 or (name.startswith("rollout-") and name.endswith(f"-{note.name}"))
                 for name in names
             ):
-                text = note.read_text(encoding="utf-8", errors="replace")
-                yield f"{label}: {text.strip()}"
+                yield f"{label}: {text_of(note)}"

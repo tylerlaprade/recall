@@ -47,7 +47,12 @@ def claude_turn(entry: JSONObject) -> tuple[str, JSONValue] | None:
     return role, entry.get("content", "")
 
 
-CLAUDE_REMINDER = re.compile(r"<system-reminder>.*?</system-reminder>\s*", re.DOTALL)
+REMINDERS = r"(?:<system-reminder>(?:(?!</system-reminder>).)*</system-reminder>\s*)+"
+
+
+CLAUDE_REMINDER = re.compile(
+    rf"^\s*{REMINDERS}|{REMINDERS}\Z", re.DOTALL | re.MULTILINE
+)
 
 
 HARNESS_ORIGINS = ("", "task-notification")

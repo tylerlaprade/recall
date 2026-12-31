@@ -66,8 +66,18 @@ SESSION_MESSAGES_SQL = """
 """
 
 
+def first_message(conn: sqlite3.Connection, session_id: str) -> str:
+    row = fetch_one(conn, f"{SESSION_MESSAGES_SQL} LIMIT 1", (session_id,))
+    return "" if row is None else sql_text(row[1])
+
+
 def delete_messages(conn: sqlite3.Connection, session_id: str) -> None:
     conn.execute(DELETE_SESSION_SQL, (session_id,))
+
+
+def forget(conn: sqlite3.Connection, session_id: str) -> None:
+    conn.execute("DELETE FROM sessions WHERE session_id = ?", (session_id,))
+    delete_messages(conn, session_id)
 
 
 def has_schema(conn: sqlite3.Connection) -> bool:

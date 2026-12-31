@@ -24,7 +24,6 @@ from support import (
     codex_meta,
     grok_entry,
     run_cli,
-    run_with,
     settings_for,
 )
 
@@ -32,6 +31,7 @@ from recall import exits
 from recall.cli import from_home, project_folder
 from recall.gone import MAX_STEM_BYTES
 from recall.notes import notes_on
+from recall.query import fts_query
 from recall.read import iter_messages, read
 from recall.settings import load_settings
 
@@ -283,6 +283,10 @@ class ProjectFilter(HomeCase):
                 self.assertIn("Found 2 sessions", out)
                 self.assertNotIn("my_app-old", out)
 
+    def test_the_top_folder_holds_everything(self) -> None:
+        out, _, _ = self.recall("zebrafish", "--project", "/")
+        self.assertIn("Found 4 sessions", out)
+
     def test_a_folder_in_this_home_travels_as_one_in_the_other_home(self) -> None:
         home = Path.home()
         self.assertEqual(from_home(str(home / "api")), "~/api")
@@ -328,12 +332,18 @@ class HarnessText(HomeCase):
                 claude_entry("<system-reminder>today's date</system-reminder>"),
                 claude_entry("<system-reminder>\na\n</system-reminder>\nmy question"),
                 claude_entry("a <system-reminder> tag", role="assistant"),
+                claude_entry("why is <system-reminder>x</system-reminder> here?"),
                 claude_tool_result("no", is_error=True),
             ],
         )
         self.assertEqual(
             self.said(path),
-            ["from another session", "my question", "a <system-reminder> tag"],
+            [
+                "from another session",
+                "my question",
+                "a <system-reminder> tag",
+                "why is <system-reminder>x</system-reminder> here?",
+            ],
         )
 
 
@@ -348,6 +358,17 @@ class Links(HomeCase):
         self.assertIn("Found 1 session (index: 1 session, 1 message)", out)
         self.assertIn(f"File: {path}\n", out)
 
+    def test_many_folders_that_link_to_each_other_are_read_once(self) -> None:
+        folders = [self.corpus.claude / f"p{number}" for number in range(12)]
+        for folder in folders:
+            folder.mkdir(parents=True)
+            for other in folders:
+                (folder / f"to-{other.name}").symlink_to(other)
+        self.corpus.write(folders[0] / "a.jsonl", [claude_entry("zebrafish")])
+        out, _, _ = self.recall("zebrafish")
+        self.assertIn("(index: 1 session,", out)
+        self.assertIn(f"File: {folders[0] / 'a.jsonl'}\n", out)
+
     def test_folders_that_link_to_each_other_end(self) -> None:
         one, two = self.tmp / "one", self.tmp / "two"
         self.corpus.write(one / "a.jsonl", [claude_entry("zebrafish")])
@@ -359,6 +380,27 @@ class Links(HomeCase):
 
 
 class Shown(HomeCase):
+    def test_an_excerpt_keeps_the_spaces_it_had(self) -> None:
+        for number, (text, query) in enumerate(
+            (
+                ("오늘 **재시도** 로직 을 고쳤다 그리고 retry 를 뺐다", "재시도"),
+                ("今日は**潮汐**の表を直した", "潮汐"),
+            )
+        ):
+            with self.subTest(query=query):
+                self.corpus.claude_session(
+                    f"{UUID}{number}", [claude_entry(text.replace("**", ""))]
+                )
+                self.assertIn(f"> {text}\n", self.recall(query)[0])
+
+    def test_a_note_is_shown_with_an_opencode_session(self) -> None:
+        notes = self.tmp / "notes"
+        notes.mkdir()
+        (notes / "ses_2").write_text("\x1b[31mabout two")
+        self.settings = self.settings._replace(notes={"NOTE": notes})
+        path = self.corpus.opencode_session("ses_2", [("user", ["hello"])])
+        self.assertIn("NOTE: [31mabout two", self.read(path)[1])
+
     def test_a_note_belongs_to_a_whole_name(self) -> None:
         notes = self.tmp / "notes"
         (notes / "work").mkdir(parents=True)
@@ -378,7 +420,12 @@ class Shown(HomeCase):
 
     def test_terminal_codes_in_a_transcript_do_not_reach_the_terminal(self) -> None:
         path = self.corpus.claude_session(
-            f"{UUID}1", [claude_entry("\x1b[31mred\x1b]0;title\x07 zebrafish\x9b")]
+            f"{UUID}1",
+            [
+                claude_entry(
+                    "\x1b[31mred\x1b]0;title\x07 zebrafish\x9b", cwd="/w/\x1b[31m"
+                )
+            ],
         )
         for out in (self.recall("zebrafish")[0], self.read(path, "--pretty")[0]):
             self.assertIn("zebrafish", out)
@@ -394,10 +441,12 @@ class NamedConfig(HomeCase):
             with (
                 self.subTest(named=named),
                 mock.patch.dict(os.environ, {"RECALL_CONFIG": named}),
+                redirect_stderr(StringIO()) as err,
                 self.assertRaises(SystemExit) as stopped,
             ):
                 load_settings()
-            self.assertIn(complaint, str(stopped.exception.code))
+            self.assertEqual(stopped.exception.code, exits.USAGE)
+            self.assertIn(complaint, err.getvalue())
 
     def test_a_config_file_is_found_through_either_variable(self) -> None:
         config = self.tmp / "recall" / "config.toml"
@@ -414,21 +463,86 @@ class NamedConfig(HomeCase):
                 self.assertEqual(load_settings().index, Path("/kept/index.db"))
 
 
-class Copies(HomeCase):
-    def test_leaving_out_a_machines_copies_makes_room_for_the_rest(self) -> None:
-        self.corpus.claude_session(f"{UUID}1", [claude_entry("zebrafish at home")])
-        for number in range(4):
-            self.corpus.write(
-                self.settings.copies
-                / "laptop/.claude/projects/p"
-                / f"{UUID[:-1]}{number}9.jsonl",
-                [claude_entry("zebrafish zebrafish")],
+class SearchesWrittenWrong(HomeCase):
+    def test_a_parenthesis_without_its_pair_is_refused(self) -> None:
+        for query in ("retry AND (timeout OR backoff", "(retry OR x) :)", ")", "("):
+            with self.subTest(query=query):
+                _, err, code = self.recall(query)
+                self.assertEqual(code, exits.USAGE)
+                self.assertIn("parenthesis has no", err)
+
+    def test_pasted_code_keeps_its_parentheses(self) -> None:
+        self.corpus.claude_session(f"{UUID}1", [claude_entry("call foo(a, b) twice")])
+        for query in ("foo(a, b)", "twice AND (foo(a, b))", "foo(a, )", "()  foo"):
+            with self.subTest(query=query):
+                self.assertTrue(self.found(query))
+
+    def test_not_covers_the_same_words_with_and_without_a_group(self) -> None:
+        self.assertEqual(
+            fts_query("retry NOT timeout (backoff)"),
+            "retry NOT (timeout AND (backoff))",
+        )
+
+    def test_a_prefix_may_hold_punctuation(self) -> None:
+        self.corpus.claude_session(f"{UUID}1", [claude_entry("open claude-code now")])
+        self.assertTrue(self.found("claude-co*"))
+        for query in ("*", "**", "-*"):
+            with self.subTest(query=query):
+                self.assertIn(self.recall(query)[2], (exits.NO_RESULTS, exits.USAGE))
+
+    def test_text_that_is_not_utf_8_is_refused(self) -> None:
+        for argv in (("caf\udce9",), ("words", "--project", "/caf\udce9")):
+            with self.subTest(argv=argv):
+                self.assertEqual(self.recall(*argv)[2], exits.USAGE)
+
+    def test_a_crash_is_not_an_empty_answer(self) -> None:
+        def crash() -> int:
+            raise RuntimeError("a bug")
+
+        err = StringIO()
+        with redirect_stderr(err), self.assertRaises(SystemExit) as left:
+            exits.leave_with(crash)
+        self.assertEqual(left.exception.code, exits.BROKEN_INDEX)
+        self.assertIn("a bug", err.getvalue())
+
+
+class Upgraded(HomeCase):
+    def older_parser(self) -> None:
+        with closing(sqlite3.connect(self.db)) as conn:
+            conn.execute("UPDATE sessions SET parser_version = 3")
+            conn.execute("UPDATE messages SET text = 'as an older parser read it'")
+            conn.commit()
+
+    def test_a_session_that_moved_before_the_upgrade_is_one_session(self) -> None:
+        name = f"rollout-2026-01-01T00-00-00-{UUID}6.jsonl"
+        turns = [codex_meta(f"{UUID}6"), codex_entry("the zebrafish")]
+        path = self.corpus.write(self.corpus.codex / name, turns)
+        self.recall("zebrafish")
+        self.older_parser()
+        path.unlink()
+        self.corpus.write(self.corpus.codex_archived / name, turns)
+        out, _, _ = self.recall("zebrafish")
+        self.assertIn("(index: 1 session, 1 message)", out)
+        self.assertNotIn("@", out)
+        self.assertFalse(self.settings.gone.exists())
+
+    def test_a_session_already_listed_twice_becomes_one(self) -> None:
+        path = self.corpus.claude_session(f"{UUID}1", [claude_entry("zebrafish")])
+        self.recall("zebrafish")
+        project = path.parent
+        project.rename(project.with_name("renamed"))
+        project.symlink_to(project.with_name("renamed"))
+        with closing(sqlite3.connect(self.db)) as conn:
+            conn.execute(
+                "INSERT INTO sessions SELECT session_id || '@12345678', source, "
+                "replace(file_path, '/proj/', '/renamed/'), project, slug, timestamp, "
+                "mtime, byte_offset, tail_hash, parser_version, last_active FROM sessions"
             )
-        argv = ("zebrafish", "--limit", "2")
-        self.assertNotIn("at home", run_with(self.settings, *argv)[0])
-        out, _, _ = run_with(self.settings, *argv, "--without-copies-of", "laptop")
-        self.assertIn("at home", out)
-        self.assertIn("Found 1 session (", out)
+            conn.commit()
+        out, _, _ = self.recall("zebrafish")
+        self.assertIn("(index: 1 session, 1 message)", out)
+        self.assertIn(f"ID: {UUID}1\n", out)
+        self.assertIn("/renamed/", out)
 
 
 if __name__ == "__main__":

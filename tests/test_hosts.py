@@ -128,7 +128,7 @@ class OtherMachines(MachineCase):
         ):
             with self.subTest(argv=argv):
                 asked = parse_arguments([*argv, "--host", "laptop"])
-                received = parse_arguments(remote_arguments(asked, ()))
+                received = parse_arguments(remote_arguments(asked, asked.limit))
                 self.assertEqual(
                     vars(received), vars(asked) | {"host": None, "json": True}
                 )
@@ -136,7 +136,9 @@ class OtherMachines(MachineCase):
     def test_a_query_that_starts_with_a_dash_travels(self) -> None:
         asked = parse_arguments(["--host", "laptop", "--", "--limit"])
         self.assertEqual(asked.query, "--limit")
-        self.assertEqual(parse_arguments(remote_arguments(asked, ())).query, "--limit")
+        self.assertEqual(
+            parse_arguments(remote_arguments(asked, asked.limit)).query, "--limit"
+        )
 
     def test_the_tool_call_filter_applies_on_the_other_machine(self) -> None:
         home = self.machine("laptop")
@@ -309,11 +311,12 @@ class CopiesOfOtherMachines(MachineCase):
 
     def copy_held_by(self, home: Path, machine: str, *said: str) -> None:
         copies = home / ".local" / "share" / "recall" / "hosts"
+        self.said_on(copies / machine, machine, *said)
+
+    def said_on(self, home: Path, machine: str, *said: str) -> None:
         for number, text in enumerate(said):
             self.corpus.write(
-                roots_under(copies / machine).claude
-                / "p"
-                / f"{machine}-{number}.jsonl",
+                roots_under(home).claude / "p" / f"{machine}-{number}.jsonl",
                 [claude_entry(text)],
             )
 
@@ -332,13 +335,65 @@ class CopiesOfOtherMachines(MachineCase):
 
     def test_copies_of_a_machine_that_answers_do_not_crowd_out_the_rest(self) -> None:
         server = self.machine("server", "zebrafish of the server alone")
-        self.copy_held_by(server, "tablet", *(["zebrafish zebrafish"] * 3))
-        self.machine("tablet")
+        said = ["zebrafish zebrafish"] * 7
+        self.copy_held_by(server, "tablet", *said)
+        self.said_on(self.machine("tablet"), "tablet", *said)
         out, _, _ = self.recall(
             "zebrafish", "--limit", "2", "--host", "server", "--host", "tablet"
         )
         self.assertIn("of the server alone", out)
         self.assertNotIn("[claude on tablet]", out)
+
+    def test_a_copy_the_machine_itself_no_longer_has_still_shows(self) -> None:
+        self.corpus.write(
+            roots_under(self.settings.copies / "laptop").claude / "p" / "old.jsonl",
+            [claude_entry("zebrafish from long ago")],
+        )
+        self.machine("laptop", "something else")
+        out, _, code = self.recall("zebrafish", "--host", "laptop")
+        self.assertEqual(code, 0)
+        self.assertIn("[claude on laptop]", out)
+
+    def test_copies_of_this_machine_do_not_crowd_out_the_server(self) -> None:
+        server = self.machine("server", "zebrafish of the server alone")
+        said = [f"zebrafish zebrafish {number}" for number in range(12)]
+        self.copy_held_by(server, "alias", *said)
+        for number, text in enumerate(said):
+            self.corpus.write(
+                self.corpus.claude / "p" / f"alias-{number}.jsonl",
+                [claude_entry(text)],
+            )
+        for limit in ("1", "3", "4", "10"):
+            with self.subTest(limit=limit):
+                out, _, _ = self.recall(
+                    "zebrafish", "--host", "server", "--limit", limit
+                )
+                self.assertIn("of the server alone", out)
+                self.assertNotIn("[claude on alias]", out)
+
+    def test_different_conversations_of_one_name_are_both_shown(self) -> None:
+        self.copy_held_by(self.machine("server"), "tablet", "zebrafish on the tablet")
+        self.corpus.write(
+            self.corpus.claude / "p" / "tablet-0.jsonl",
+            [claude_entry("zebrafish of another run")],
+        )
+        out, _, _ = self.recall("zebrafish", "--host", "server")
+        self.assertIn("on the tablet", out)
+        self.assertIn("of another run", out)
+
+    def test_one_conversation_copied_to_two_places_is_shown_once(self) -> None:
+        server = self.machine("server")
+        for name in ("first", "second"):
+            for copies in (
+                self.settings.copies,
+                server / ".local" / "share" / "recall" / "hosts",
+            ):
+                self.corpus.write(
+                    roots_under(copies / "tablet").claude / name / "journal.jsonl",
+                    [claude_entry(f"zebrafish {name}")],
+                )
+        out, _, _ = self.recall("zebrafish", "--host", "server")
+        self.assertEqual(out.count("[claude on tablet]"), 2)
 
     def test_a_live_search_replaces_what_was_copied_from_that_machine(self) -> None:
         self.machine("laptop", "a distinctive turn from the machine itself")

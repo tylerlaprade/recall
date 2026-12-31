@@ -23,8 +23,9 @@ always = true
 - `index`: the search index.
 - `gone`: where recall saves conversations whose transcripts were deleted.
 - `copies`: copies of other computers' histories, one folder for each computer, laid out
-  like its home folder. A copy shows as `[claude on laptop]`. When `--host` reaches that
-  computer itself, its own results take the place of the copies.
+  like its home folder. A copy shows as `[claude on laptop]`. With `--host`, a conversation
+  found on the computer it came from isn't shown again as a copy. A copy still shows when
+  that computer can't be reached or no longer has the conversation.
 - `remote_shell`: how to run a command on another computer. recall replaces `{host}` with
   the name you gave to `--host`, and `{command}` with one shell command.
 - `[notes]`: folders of notes about sessions. A file named after a session's ID appears

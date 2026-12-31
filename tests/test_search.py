@@ -88,20 +88,19 @@ class SanitizeQuery(unittest.TestCase):
     def test_parentheses_group(self) -> None:
         self.assertEqual(
             fts_query("retry AND (timeout OR backoff)"),
-            "retry AND ( timeout OR backoff )",
+            "retry AND (timeout OR backoff)",
         )
-        self.assertEqual(fts_query("((a OR b) c)"), "( ( a OR b ) AND c )")
+        self.assertEqual(fts_query("((a OR b) c)"), "(((a OR b) AND c))")
 
     def test_a_group_beside_a_word_means_both(self) -> None:
-        self.assertEqual(fts_query("retry (a OR b)"), "retry AND ( a OR b )")
-        self.assertEqual(fts_query('(a OR b) "c d"'), '( a OR b ) AND "c d"')
+        self.assertEqual(fts_query("retry (a OR b)"), "(retry AND (a OR b))")
+        self.assertEqual(fts_query('(a OR b) "c d"'), '((a OR b) AND "c d")')
 
     def test_a_call_keeps_its_own_parentheses(self) -> None:
         self.assertEqual(fts_query("main()"), '"main()"')
-        self.assertEqual(fts_query("(main() OR run(x))"), '( "main()" OR "run(x)" )')
+        self.assertEqual(fts_query("(main() OR run(x))"), '("main()" OR "run(x)")')
 
-    def test_parentheses_that_do_not_pair_up_are_dropped(self) -> None:
-        self.assertEqual(fts_query("retry) (a"), "retry a")
+    def test_a_parenthesis_inside_a_word_is_part_of_it(self) -> None:
         self.assertEqual(fts_query(":( retry"), '":(" retry')
 
     def test_empty_parentheses_are_dropped(self) -> None:

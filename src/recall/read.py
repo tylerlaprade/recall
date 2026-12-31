@@ -8,6 +8,7 @@ from contextlib import closing
 from typing import TYPE_CHECKING
 
 from recall import exits
+from recall.gone import gone_file_name
 from recall.notes import notes_on
 from recall.settings import load_settings
 from recall.sources.opencode import opencode_messages
@@ -19,10 +20,19 @@ from recall.transcripts import (
     split_opencode_path,
     transcript_exists,
 )
-from recall.values import JSONObject, fetch_one, parse_json, printable, session_path
+from recall.values import (
+    JSONObject,
+    fetch_one,
+    parse_json,
+    printable,
+    session_path,
+    sql_int,
+    sql_text,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
+    from pathlib import Path
 
     from recall.messages import Message
     from recall.settings import Settings
@@ -131,27 +141,38 @@ def parse_arguments(argv: Sequence[str] | None) -> Arguments:
     return parser.parse_args(argv, namespace=Arguments())
 
 
-def was_indexed(path: str, settings: Settings) -> bool:
+def saved_as(path: str, settings: Settings) -> Path | None:
     if not settings.index.exists():
-        return False
+        return None
     with closing(sqlite3.connect(str(settings.index))) as conn:
-        found = fetch_one(conn, "SELECT 1 FROM sessions WHERE file_path = ?", (path,))
-    return found is not None
+        row = fetch_one(
+            conn,
+            "SELECT session_id, source, project, timestamp FROM sessions WHERE file_path = ?",
+            (path,),
+        )
+    if row is None:
+        return None
+    session_id, source, project, timestamp = row
+    return settings.gone / gone_file_name(
+        sql_text(session_id), sql_text(source), sql_text(project), sql_int(timestamp)
+    )
 
 
 def report_missing(path: str, settings: Settings) -> int:
     try:
-        indexed = was_indexed(path, settings)
+        saved = saved_as(path, settings)
     except sqlite3.Error as error:
         print(f"Cannot use the index at {settings.index}: {error}", file=sys.stderr)
         return exits.BROKEN_INDEX
-    if not indexed:
+    if saved is None:
         print(f"recall-read: there is no transcript at {path}", file=sys.stderr)
         return exits.USAGE
-    print(
-        f"Transcript gone: {path} no longer exists. What recall indexed of it is saved in {settings.gone}.",
-        file=sys.stderr,
+    kept = (
+        f"What recall read of it is saved in {saved}."
+        if saved.exists()
+        else "recall still finds what it read of it."
     )
+    print(f"Transcript gone: {path} no longer exists. {kept}", file=sys.stderr)
     return exits.TRANSCRIPT_GONE
 
 
@@ -169,8 +190,11 @@ def read(argv: Sequence[str] | None, settings: Settings) -> int:
     args = parse_arguments(argv)
     if not transcript_exists(args.path):
         return report_missing(args.path, settings)
-    for note in notes_on(settings.notes, args.path):
-        print(note, file=sys.stderr)
+    opencode_id = (
+        [split_opencode_path(args.path)[1]] if OPENCODE_PATH_SEP in args.path else []
+    )
+    for note in notes_on(settings.notes, args.path, *opencode_id):
+        print(printable(note), file=sys.stderr)
     try:
         print_messages(args.path, pretty=args.pretty, tools=args.tools)
     except UNREADABLE as error:
@@ -180,4 +204,4 @@ def read(argv: Sequence[str] | None, settings: Settings) -> int:
 
 
 def main() -> None:
-    sys.exit(read(None, load_settings()))
+    exits.leave_with(lambda: read(None, load_settings()))

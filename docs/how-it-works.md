@@ -55,6 +55,6 @@ A search that couldn't read everything never looks like a search that found noth
 | 0         | Results found                                                        |
 | 1         | Nothing matched                                                      |
 | 2         | The command or the search was written wrong                          |
-| 3         | The index couldn't be read                                           |
+| 3         | The index couldn't be read, or recall crashed                        |
 | 4         | Some sessions, or another computer, couldn't be read; stderr names them |
 | 5         | `recall-read` only: the transcript was deleted                       |

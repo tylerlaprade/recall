@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import math
 import sqlite3
 import time
@@ -9,7 +8,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, NamedTuple
 
 from recall.messages import TOOL_ROLE
-from recall.query import fts_query, rejoined
+from recall.query import QueryError, fts_query, rejoined
 from recall.values import (
     Row,
     SqlValue,
@@ -24,10 +23,6 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
 FTS_ERROR = "fts5: "
-
-
-class QueryError(Exception):
-    pass
 
 
 SECONDS_PER_DAY = 86400
@@ -48,7 +43,6 @@ class Scope(NamedTuple):
     source: str | None = None
     limit: int = 10
     tools: ToolRows = ToolRows.INCLUDE
-    without: tuple[str, ...] = ()
 
 
 class Result(NamedTuple):
@@ -70,7 +64,6 @@ def scope_params(scope: Scope) -> dict[str, SqlValue]:
     )
     return {
         "project": scope.project if scope.project != "" else None,
-        "without": json.dumps(scope.without) if scope.without != () else None,
         "cutoff": cutoff,
         "source": scope.source if scope.source != "" else None,
     }
@@ -92,9 +85,6 @@ LIST_SQL = """
     WHERE (:project IS NULL OR inside(project, :project))
         AND (:cutoff IS NULL OR last_active >= :cutoff)
         AND (:source IS NULL OR source = :source)
-        AND (:without IS NULL OR NOT EXISTS (
-            SELECT 1 FROM json_each(:without) WHERE inside(file_path, value)
-        ))
     ORDER BY last_active DESC
     LIMIT :limit
 """
@@ -123,9 +113,6 @@ FILTERED_RANKED_SQL = """
             WHERE (:project IS NULL OR inside(project, :project))
                 AND (:cutoff IS NULL OR last_active >= :cutoff)
                 AND (:source IS NULL OR source = :source)
-                AND (:without IS NULL OR NOT EXISTS (
-                    SELECT 1 FROM json_each(:without) WHERE inside(file_path, value)
-                ))
         )
     GROUP BY session_id
     ORDER BY best_rank
@@ -143,8 +130,9 @@ EXCERPT_SQL = """
 
 
 def inside(path: str | None, folder: str) -> bool:
+    above = folder.rstrip("/")
     return path is not None and (
-        path == folder or path.startswith((f"{folder}/", f"{folder}\\"))
+        path == folder or path.startswith((f"{above}/", f"{above}\\"))
     )
 
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import sqlite3
 from compression import zstd
 from contextlib import closing
@@ -33,6 +34,9 @@ UNREADABLE = (
 
 
 Skip = tuple[str, str]
+
+
+UNIQUE_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE)
 
 
 TAIL_WINDOW = 4096

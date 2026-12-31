@@ -34,13 +34,18 @@ class GoneSaves(NamedTuple):
 def gone_file_name(session_id: str, source: str, project: str, timestamp: int) -> str:
     date = format_timestamp(timestamp).replace("unknown", "undated")
     name = session_path(project).name if project != "" else "no-project"
-    stem = re.sub(r"[^\w.@-]+", "-", f"{date}_{source}_{name}_{session_id}")
+    stem = re.sub(r"[^\w.@-]+", "-", f"{source}_{name}_{session_id}")
     whole = stem.encode()
-    if len(whole) > MAX_STEM_BYTES:
+    room = MAX_STEM_BYTES - len(f"{date}_")
+    if len(whole) > room:
         digest = hashlib.sha256(whole).hexdigest()[:16]
-        kept = whole[: MAX_STEM_BYTES - len(digest) - 1].decode(errors="ignore")
+        kept = whole[: room - len(digest) - 1].decode(errors="ignore")
         stem = f"{kept}-{digest}"
-    return f"{stem}.md"
+    return f"{date}_{stem}.md"
+
+
+def without_date(name: str) -> str:
+    return name.partition("_")[2]
 
 
 def gone_session_text(conn: sqlite3.Connection, row: Sequence[SqlValue]) -> str:
@@ -76,7 +81,7 @@ def save_text(text: str, folder: Path, name: str) -> None:
 
 def names_in(folder: Path) -> set[str]:
     try:
-        return {entry.name for entry in folder.iterdir()}
+        return {without_date(entry.name) for entry in folder.iterdir()}
     except OSError:
         return set()
 
@@ -102,9 +107,9 @@ def save_gone_sessions(
             sql_text(project),
             sql_int(timestamp),
         )
-        if name in already:
+        if without_date(name) in already:
             continue
-        already.add(name)
+        already.add(without_date(name))
         try:
             save_text(gone_session_text(conn, row), folder, name)
         except OSError as error:

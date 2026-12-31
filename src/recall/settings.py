@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import os
 import socket
+import sys
 import tomllib
 from pathlib import Path, PurePath
-from typing import TYPE_CHECKING, NamedTuple, cast
+from typing import TYPE_CHECKING, NamedTuple, NoReturn, cast
+
+from recall import exits
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -172,16 +175,21 @@ def settings_from(config: Path, home: Path, environ: Mapping[str, str]) -> Setti
     return settings
 
 
+def refuse(reason: str) -> NoReturn:
+    print(f"recall: {reason}", file=sys.stderr)
+    raise SystemExit(exits.USAGE)
+
+
 def load_settings() -> Settings:
     home = Path.home()
     config_home = folder_from(os.environ, "XDG_CONFIG_HOME", home / ".config")
     named = os.environ.get("RECALL_CONFIG", "")
     if named != "" and not Path(named).is_absolute():
-        raise SystemExit(f"recall: RECALL_CONFIG must be a full path, not {named}")
+        refuse(f"RECALL_CONFIG must be a full path, not {named}")
     if named != "" and not Path(named).exists():
-        raise SystemExit(f"recall: RECALL_CONFIG names {named}, which does not exist")
+        refuse(f"RECALL_CONFIG names {named}, which does not exist")
     config = Path(named) if named != "" else config_home / "recall" / "config.toml"
     try:
         return settings_from(config, home, os.environ)
     except (OSError, tomllib.TOMLDecodeError, SettingsError) as error:
-        raise SystemExit(f"recall: {config}: {error}") from error
+        refuse(f"{config}: {error}")

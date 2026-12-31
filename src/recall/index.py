@@ -16,6 +16,7 @@ from recall.schema import (
     SESSION_MESSAGES_SQL,
     create_schema,
     delete_messages,
+    forget,
     has_schema,
     migrate_message_columns,
     migrate_schema,
@@ -23,6 +24,7 @@ from recall.schema import (
 from recall.sources.grok import grok_summary_mtime
 from recall.sources.registry import parse_session
 from recall.transcripts import (
+    UNIQUE_ID,
     ParsedSession,
     SessionMetadata,
     Skip,
@@ -150,10 +152,21 @@ def continues(
     return messages[: len(kept)] == kept
 
 
+def belongs_to(
+    conn: sqlite3.Connection, parsed: ParsedSession, former: Indexed | None
+) -> bool:
+    session_id = parsed.metadata.session_id
+    if continues(conn, session_id, parsed.messages):
+        return True
+    read_by_older_rules = former is not None and former.parser_version < PARSER_VERSION
+    return read_by_older_rules and UNIQUE_ID.search(session_id) is not None
+
+
 def claim_session_id(
     conn: sqlite3.Connection,
     parsed: ParsedSession,
     prior: Indexed | None,
+    existing: dict[str, Indexed],
     claimed_by: dict[str, str],
 ) -> str:
     session_id, fpath = parsed.metadata.session_id, parsed.metadata.file_path
@@ -162,7 +175,7 @@ def claim_session_id(
         if (
             prior is not None
             or transcript_exists(owner)
-            or not continues(conn, session_id, parsed.messages)
+            or not belongs_to(conn, parsed, existing.get(owner))
         ):
             digest = hashlib.sha256(fpath.encode("utf-8")).hexdigest()[:8]
             session_id = f"{session_id}@{digest}"
@@ -243,10 +256,11 @@ def record_full_read(
 def index_file(
     conn: sqlite3.Connection,
     scanned: ScannedFile,
-    prior: Indexed | None,
+    existing: dict[str, Indexed],
     claimed_by: dict[str, str],
     skipped: list[Skip],
 ) -> bool:
+    prior = existing.get(scanned.path)
     mtime = current_mtime(scanned, skipped)
     if mtime is None:
         return False
@@ -268,8 +282,7 @@ def index_file(
         return False
 
     if prior is not None and start == 0:
-        conn.execute("DELETE FROM sessions WHERE session_id = ?", (prior.session_id,))
-        delete_messages(conn, prior.session_id)
+        forget(conn, prior.session_id)
 
     end_offset = result.end_offset if resumable(scanned) else 0
     resume_point = (mtime, end_offset, tail_hash_at(scanned.path, end_offset))
@@ -278,7 +291,7 @@ def index_file(
         session_id = prior.session_id
         record_tail_read(conn, prior, result.metadata, resume_point)
     else:
-        session_id = claim_session_id(conn, result, prior, claimed_by)
+        session_id = claim_session_id(conn, result, prior, existing, claimed_by)
         if prior is None:
             delete_messages(conn, session_id)
         record_full_read(conn, session_id, result.metadata, resume_point)
@@ -288,6 +301,21 @@ def index_file(
         [(session_id, role, text, spaced(text)) for role, text in result.messages],
     )
     return True
+
+
+def paths_read_twice(existing: dict[str, Indexed], on_disk: set[str]) -> list[str]:
+    left = [path for path in existing if path not in on_disk and Path(path).exists()]
+    if left == []:
+        return []
+    read_as = {os.path.realpath(path): path for path in on_disk}
+    twice: list[str] = []
+    for path in left:
+        now = read_as.get(os.path.realpath(path))
+        if now is not None:
+            twice.append(path)
+            if now in existing and now not in twice:
+                twice.append(now)
+    return twice
 
 
 def index_sessions(
@@ -301,15 +329,17 @@ def index_sessions(
             for path, row in existing.items()
         }
 
-    claimed_by = {row.session_id: path for path, row in existing.items()}
     indexed = 0
     skipped: list[Skip] = []
 
     conn.execute("INSERT INTO messages(messages, rank) VALUES('automerge', 0)")
 
     on_disk = scan_session_files(settings, skipped)
+    for path in paths_read_twice(existing, {scanned.path for scanned in on_disk}):
+        forget(conn, existing.pop(path).session_id)
+    claimed_by = {row.session_id: path for path, row in existing.items()}
     for scanned in on_disk:
-        if index_file(conn, scanned, existing.get(scanned.path), claimed_by, skipped):
+        if index_file(conn, scanned, existing, claimed_by, skipped):
             indexed += 1
     gone = save_gone_sessions(
         conn, {scanned.path for scanned in on_disk}, settings.gone

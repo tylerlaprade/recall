@@ -83,14 +83,12 @@ def real_path(entry: os.DirEntry[str]) -> str:
 class Folder(NamedTuple):
     path: str
     real: str
-    links: frozenset[str]
+    linked: bool
 
-    def inside(self, entry: os.DirEntry[str]) -> Folder | None:
-        if not entry.is_symlink():
-            return Folder(entry.path, f"{self.real}{os.sep}{entry.name}", self.links)
-        real = real_path(entry)
-        loops = real in self.links or PurePath(self.real).is_relative_to(real)
-        return None if loops else Folder(entry.path, real, self.links | {real})
+    def inside(self, entry: os.DirEntry[str]) -> Folder:
+        if entry.is_symlink():
+            return Folder(entry.path, real_path(entry), linked=True)
+        return Folder(entry.path, f"{self.real}{os.sep}{entry.name}", self.linked)
 
 
 class Match(NamedTuple):
@@ -102,34 +100,50 @@ class Match(NamedTuple):
 def match_in(folder: Folder, entry: os.DirEntry[str]) -> Match:
     if entry.is_symlink():
         return Match(entry.path, real_path(entry), linked=True)
-    real = f"{folder.real}{os.sep}{entry.name}"
-    return Match(entry.path, real, linked=folder.links != frozenset())
+    return Match(entry.path, f"{folder.real}{os.sep}{entry.name}", folder.linked)
+
+
+class Walk(NamedTuple):
+    skipped: list[Skip]
+    entered: set[tuple[str, tuple[str, ...]]]
+    links: list[tuple[Folder, tuple[str, ...]]]
+
+    def through(self, folder: Folder, parts: tuple[str, ...]) -> Iterator[Match]:
+        if (folder.real, parts) in self.entered:
+            return
+        self.entered.add((folder.real, parts))
+        try:
+            with os.scandir(folder.path) as scanned:
+                entries = list(scanned)
+        except FileNotFoundError:
+            return
+        except OSError as error:
+            self.skipped.append((folder.path, str(error)))
+            return
+        anywhere = parts[0] == "**"
+        wanted, *rest = parts[1:] if anywhere else parts
+        for entry in entries:
+            matches = name_matches(entry.name, wanted)
+            if matches and rest == []:
+                yield match_in(folder, entry)
+                continue
+            enters = matches or (anywhere and name_matches(entry.name, "*"))
+            if not enters or not is_folder(entry):
+                continue
+            below = folder.inside(entry)
+            remaining = parts if anywhere else tuple(rest)
+            if not entry.is_symlink():
+                yield from self.through(below, remaining)
+            elif not PurePath(folder.real).is_relative_to(below.real):
+                self.links.append((below, remaining))
 
 
 def files_matching(
-    folder: Folder, parts: tuple[str, ...], skipped: list[Skip]
+    top: Folder, parts: tuple[str, ...], skipped: list[Skip]
 ) -> Iterator[Match]:
-    try:
-        with os.scandir(folder.path) as scanned:
-            entries = list(scanned)
-    except FileNotFoundError:
-        return
-    except OSError as error:
-        skipped.append((folder.path, str(error)))
-        return
-    anywhere = parts[0] == "**"
-    wanted, *rest = parts[1:] if anywhere else parts
-    for entry in entries:
-        matches = name_matches(entry.name, wanted)
-        if matches and rest == []:
-            yield match_in(folder, entry)
-            continue
-        enters = matches or (anywhere and name_matches(entry.name, "*"))
-        below = folder.inside(entry) if enters and is_folder(entry) else None
-        if below is not None:
-            yield from files_matching(
-                below, parts if anywhere else tuple(rest), skipped
-            )
+    walk = Walk(skipped, set(), [(top, parts)])
+    while walk.links != []:
+        yield from walk.through(*walk.links.pop(0))
 
 
 def found_once(matches: Iterable[Match]) -> list[str]:
@@ -138,7 +152,7 @@ def found_once(matches: Iterable[Match]) -> list[str]:
 
 
 def files_under(root: Path, pattern: PurePath, skipped: list[Skip]) -> list[str]:
-    top = Folder(str(root), os.path.realpath(root), frozenset())
+    top = Folder(str(root), os.path.realpath(root), linked=False)
     return found_once(files_matching(top, pattern.parts, skipped))
 
 
