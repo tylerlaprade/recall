@@ -1,0 +1,61 @@
+#!/bin/bash
+set -euo pipefail
+repository=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+home=$(mktemp -d)
+home=$(cd "$home" && pwd -P)
+trap 'rm -rf "$home"' EXIT
+uv=$(command -v uv)
+
+stranger() {
+  env -i HOME="$home" PATH="$home/.local/bin:${uv%/*}:/usr/bin:/bin" "$@"
+}
+
+expect() {
+  if ! grep -qF -- "$1" "$home/said"; then
+    echo "Expected this and did not get it: $1" >&2
+    cat "$home/said" >&2
+    exit 1
+  fi
+}
+
+stranger uv tool install --quiet "$repository"
+
+mkdir -p "$home/.claude/projects/-work-api" "$home/.codex/sessions/2026/01/02"
+cat >"$home/.claude/projects/-work-api/11111111-1111-1111-1111-111111111111.jsonl" <<'SESSION'
+{"type":"user","cwd":"/work/api","timestamp":"2026-01-01T10:00:00Z","message":{"role":"user","content":"why do the retries pile up"}}
+{"type":"assistant","cwd":"/work/api","timestamp":"2026-01-01T10:01:00Z","message":{"role":"assistant","content":[{"type":"text","text":"Every client retries at the same second."},{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"rg backoff src"}}]}}
+SESSION
+cat >"$home/.codex/sessions/2026/01/02/rollout-2026-01-02T00-00-00-22222222-2222-2222-2222-222222222222.jsonl" <<'SESSION'
+{"timestamp":"2026-01-02T00:00:00Z","type":"session_meta","payload":{"id":"22222222-2222-2222-2222-222222222222","cwd":"/work/api"}}
+{"timestamp":"2026-01-02T00:01:00Z","type":"response_item","payload":{"role":"user","content":[{"type":"input_text","text":"add jitter to the retry"}]}}
+SESSION
+
+stranger recall retry >"$home/said"
+expect "Found 2 sessions (index: 2 sessions, 4 messages)"
+expect "[claude]"
+expect "[codex]"
+
+stranger recall backoff --tools-only >"$home/said"
+expect "> [tool] Bash: rg **backoff** src"
+
+transcript=$(sed -n 's/^ *File: //p' "$home/said")
+stranger recall-read --pretty "$transcript" >"$home/said"
+expect "Every client retries at the same second."
+
+stranger sh -c 'recall nothingsaysthis; echo "exit $?"' >"$home/said" 2>&1
+expect "exit 1"
+
+stranger recall-skill install >"$home/said"
+expect "$home/.claude/skills/recall/SKILL.md"
+expect "$home/.agents/skills/recall/SKILL.md"
+stranger recall-skill uninstall >/dev/null
+stranger uv tool uninstall --quiet recall
+
+left=$(cd "$home" && for each in .agents/skills/* .claude/skills/* .local/bin/recall* .local/share/recall/*; do
+  [[ ! -e $each ]] || echo "$each"
+done)
+if [[ $left != ".local/share/recall/index.db"* || $left == *skills* || $left == *bin* ]]; then
+  echo "Uninstalling left these behind: $left" >&2
+  exit 1
+fi
+echo "A stranger can install, search, read and uninstall recall."

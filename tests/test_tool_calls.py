@@ -1,29 +1,15 @@
-"""Tests for tool-call rows.
-
-Each tool call is a row of its own, tagged with the "tool" role, holding the
-tool's name and a short form of its input, so a search can answer "which
-session ran this command" or "who did I message". Tool results stay out:
-they are huge, and a search for a word would land in whatever file a session
-happened to read. A denial or an error is the one exception, kept as a line.
-"""
-
 from __future__ import annotations
 
-import io
 import json
-import sys
 import tempfile
 import unittest
 from collections import Counter
-from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import TYPE_CHECKING, override
 
-import read_session
-import recall
-from recall import TOOL_ROLE, Message, Result, Scope, ToolRows
 from support import (
     Corpus,
+    Ran,
     antigravity_entry,
     antigravity_tool_call,
     assert_matches_full_rebuild,
@@ -39,11 +25,15 @@ from support import (
     grok_entry,
     grok_tool_call,
     index,
-    pointed_at,
+    run_cli,
 )
 
+from recall.messages import MAX_TOOL_ROW_CHARS, TOOL_ROLE, Message
+from recall.read import iter_messages
+from recall.search import Result, Scope, ToolRows, search
+
 if TYPE_CHECKING:
-    from recall import JSONObject
+    from recall.values import JSONObject
 
 CLAUDE_ID = "11111111-1111-1111-1111-111111111111"
 CODEX_UUID = "01900001-0000-7000-8000-000000000001"
@@ -191,7 +181,7 @@ class ClaudeToolCalls(ToolCallCase):
 
     def test_a_row_is_capped(self) -> None:
         (row,) = self.claude(claude_tool_use("Bash", {"command": "echo " + "y" * 5000}))
-        self.assertEqual(len(row), recall.MAX_TOOL_ROW_CHARS)
+        self.assertEqual(len(row), MAX_TOOL_ROW_CHARS)
 
     def test_a_result_is_left_out(self) -> None:
         rows = self.rows_of(
@@ -234,7 +224,6 @@ class ClaudeToolCalls(ToolCallCase):
         )
 
     def test_a_request_blob_is_not_a_call(self) -> None:
-        """Claude Code also logs what it sent the API, which repeats every call made so far."""
         blob: JSONObject = {
             "type": "api-request-blob",
             "message": {
@@ -559,7 +548,6 @@ class IncrementalToolCalls(ToolCallCase):
     def test_a_call_and_its_denial_read_in_different_passes_match_a_full_rebuild(
         self,
     ) -> None:
-        """The case a resumed read meets whenever indexing runs while a tool is still running."""
         claude = self.corpus.claude_session(
             CLAUDE_ID,
             [claude_entry("start"), claude_tool_use("Bash", {"command": "sleep 60"})],
@@ -599,8 +587,6 @@ class IncrementalToolCalls(ToolCallCase):
 
 
 class SearchingToolCalls(ToolCallCase):
-    """A session where the word is both said and run, and one where it is only run."""
-
     @override
     def setUp(self) -> None:
         super().setUp()
@@ -621,12 +607,11 @@ class SearchingToolCalls(ToolCallCase):
         index(self.corpus, self.db)
 
     def search(self, tools: ToolRows) -> list[Result]:
-        with pointed_at(self.corpus, self.db):
-            conn = connect(self.db)
-            try:
-                return recall.search(conn, "zebrafish", Scope(tools=tools))
-            finally:
-                conn.close()
+        conn = connect(self.db)
+        try:
+            return search(conn, "zebrafish", Scope(tools=tools))
+        finally:
+            conn.close()
 
     def excerpts(self, tools: ToolRows) -> dict[str, str]:
         return {result.session_id[:2]: result.excerpt for result in self.search(tools)}
@@ -659,23 +644,8 @@ class SearchingToolCalls(ToolCallCase):
         self.assertEqual(code, 2)
         self.assertIn("not allowed with argument", err)
 
-    def run_main(self, *argv: str) -> tuple[str, str, int | str | None]:
-        saved = sys.argv
-        sys.argv = ["recall.py", *argv]
-        out, err = io.StringIO(), io.StringIO()
-        try:
-            with (
-                pointed_at(self.corpus, self.db),
-                redirect_stdout(out),
-                redirect_stderr(err),
-            ):
-                try:
-                    recall.main()
-                except SystemExit as e:
-                    return out.getvalue(), err.getvalue(), e.code
-                return out.getvalue(), err.getvalue(), 0
-        finally:
-            sys.argv = saved
+    def run_main(self, *argv: str) -> Ran:
+        return run_cli(self.corpus, self.db, *argv)
 
 
 class ReadSessionPrintsToolCalls(ToolCallCase):
@@ -689,7 +659,7 @@ class ReadSessionPrintsToolCalls(ToolCallCase):
                 claude_entry("It was rejected.", role="assistant"),
             ],
         )
-        printed = list(read_session.iter_messages(str(path), tools=True))
+        printed = list(iter_messages(str(path), tools=True))
         self.assertEqual(
             printed,
             [
@@ -702,14 +672,11 @@ class ReadSessionPrintsToolCalls(ToolCallCase):
         self.assertEqual(Counter(printed), self.rows(CLAUDE_ID))
 
     def test_without_tools_it_prints_only_what_was_said(self) -> None:
-        """agent_timeline reads sessions through it and treats every row as a turn."""
         path = self.corpus.claude_session(
             CLAUDE_ID,
             [claude_entry("push it"), claude_tool_use("Bash", {"command": "git push"})],
         )
-        self.assertEqual(
-            list(read_session.iter_messages(str(path))), [("user", "push it")]
-        )
+        self.assertEqual(list(iter_messages(str(path))), [("user", "push it")])
 
     def test_every_source_prints_the_rows_it_indexed(self) -> None:
         sessions = {
@@ -766,7 +733,7 @@ class ReadSessionPrintsToolCalls(ToolCallCase):
         for session_id, path in sessions.items():
             with self.subTest(session=session_id):
                 self.assertEqual(
-                    Counter(read_session.iter_messages(str(path), tools=True)),
+                    Counter(iter_messages(str(path), tools=True)),
                     indexed[session_id],
                 )
 

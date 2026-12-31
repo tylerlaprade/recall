@@ -3,8 +3,7 @@
 recall is BM25-only. dirsql's `dirsql-plugin-embeddings` shows the cheap
 local path to semantic search: model2vec static embeddings (numpy +
 tokenizers, no torch, ~100MB one-time download), a worker spawned lazily,
-vectors cached by content hash. This note is the shape of that idea fitted
-to recall, for whenever it earns its complexity.
+vectors cached by content hash. Nobody has built this for recall yet.
 
 ## Proposal
 
@@ -56,5 +55,5 @@ that is the test that matters most.
 
 - Which model2vec model (multilingual? code-aware?). Measure on real
   sessions, don't reason from model cards.
-- Cache inside `~/.recall.db` or a sidecar. Inside keeps one file to back
+- Cache inside the index or a sidecar. Inside keeps one file to back
   up and permission; a sidecar keeps the FTS index lean. Undecided.

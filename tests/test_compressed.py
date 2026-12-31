@@ -1,9 +1,3 @@
-"""Codex compresses a rollout it is done with in place, as rollout-<ts>-<uuid>.jsonl.zst.
-
-Read as a missing .jsonl, every such session looked gone, and one compressed
-before it was ever indexed was never found at all.
-"""
-
 from __future__ import annotations
 
 import os
@@ -13,7 +7,6 @@ from compression import zstd
 from pathlib import Path
 from typing import override
 
-import read_session
 from support import (
     BASE_MTIME,
     Corpus,
@@ -21,14 +14,14 @@ from support import (
     codex_meta,
     contents,
     index,
-    pointed_at,
 )
+
+from recall.read import iter_messages
 
 SESSION = "01900002-0000-7000-8000-000000000002"
 
 
 def compress_in_place(path: Path) -> Path:
-    """What Codex does to a rollout it is done with: the same name plus .zst, the original removed."""
     compressed = path.with_name(f"{path.name}.zst")
     compressed.write_bytes(zstd.compress(path.read_bytes()))
     path.unlink()
@@ -92,8 +85,7 @@ class CompressedCodexRollouts(unittest.TestCase):
 
     def test_read_session_prints_a_compressed_rollout(self) -> None:
         compressed = compress_in_place(self.rollout())
-        with pointed_at(self.corpus, self.db):
-            printed = list(read_session.iter_messages(str(compressed)))
+        printed = list(iter_messages(str(compressed)))
         self.assertEqual(printed, [("user", "make the radar loop smoother")])
 
 

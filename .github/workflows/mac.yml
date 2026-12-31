@@ -1,0 +1,40 @@
+name: Mac
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mac-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  mac:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    outputs:
+      status: ${{ job.status }}
+    steps:
+      - name: Get the code
+        uses: actions/checkout@v7
+      - name: Get uv
+        run: curl -LsSf https://astral.sh/uv/install.sh | sh
+      - name: Run the tests and install recall as a stranger would
+        run: ./check test
+
+  rerun:
+    needs: [mac]
+    if: ${{ always() && github.event_name != 'pull_request' && needs.mac.outputs.status != 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Start Rerun runner failures when the Mac job did not pass
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.ref_name }}
+        run: gh workflow run rerun-runner-failures.yml --repo "$GITHUB_REPOSITORY" --ref "$BRANCH" -f run="$GITHUB_RUN_ID" -f attempt="$GITHUB_RUN_ATTEMPT"

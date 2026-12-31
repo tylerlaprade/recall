@@ -1,0 +1,36 @@
+#!/bin/bash
+set -uo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")" || exit
+export CI=true
+failed=0
+run() {
+  echo "--- $*"
+  "$@" || failed=1
+}
+
+lint() {
+  run shellcheck check tests/stranger tests/over-ssh
+  run ruff format --check
+  run ruff check
+  run pyrefly check
+  run rumdl check .
+}
+
+check_tests() {
+  PYTHONPATH=src:tests run uv run --no-project --python '>=3.14' python -m unittest discover -s tests
+  run tests/stranger
+}
+
+case ${1:-} in
+  "")
+    lint
+    check_tests
+    ;;
+  lint) lint ;;
+  test) check_tests ;;
+  *)
+    echo "Usage: check [lint | test]" >&2
+    exit 2
+    ;;
+esac
+exit "$failed"

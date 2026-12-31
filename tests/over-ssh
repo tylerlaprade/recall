@@ -1,0 +1,13 @@
+#!/bin/bash
+set -euo pipefail
+said=$(mktemp)
+elsewhere=$(mktemp -d)
+trap 'rm -rf "$said" "$elsewhere"' EXIT
+
+mkdir -p ~/.claude/projects/-work
+cat >~/.claude/projects/-work/33333333-3333-3333-3333-333333333333.jsonl <<'SESSION'
+{"type":"user","cwd":"/work","timestamp":"2026-01-01T10:00:00Z","message":{"role":"user","content":"it's the zebrafish & friends"}}
+SESSION
+
+XDG_DATA_HOME=$elsewhere CLAUDE_CONFIG_DIR=$elsewhere recall "it's zebrafish" --host localhost 2>&1 | tee "$said"
+grep -qF "localhost: Indexed 1 sessions" "$said"

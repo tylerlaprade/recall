@@ -3,12 +3,15 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
-from typing import override
+from typing import TYPE_CHECKING, override
 
-import read_session
-import recall
-from recall import JSONObject
 from support import Corpus, assert_matches_full_rebuild, contents, index
+
+from recall.read import detect_format, iter_messages
+from recall.sources.muse import parse_muse_session
+
+if TYPE_CHECKING:
+    from recall.values import JSONObject
 
 SESSION = "11111111-2222-4333-8444-555555555555"
 
@@ -61,7 +64,7 @@ class MuseHistory(unittest.TestCase):
             run_event({"kind": "terminal", "terminal": "completed"}, 5),
         ]
         self.corpus.write(self.path, entries)
-        parsed = recall.parse_muse_session(str(self.path), 0, [])
+        parsed = parse_muse_session(str(self.path), 0, [])
         if parsed is None:
             self.fail("Muse session was not parsed")
         self.assertEqual(parsed.metadata.session_id, SESSION)
@@ -69,10 +72,8 @@ class MuseHistory(unittest.TestCase):
         self.assertEqual(
             parsed.messages, [("user", "Check this change"), ("assistant", "Checked.")]
         )
-        self.assertEqual(
-            list(read_session.iter_messages(str(self.path))), parsed.messages
-        )
-        self.assertEqual(read_session.detect_format(str(self.path)), "muse")
+        self.assertEqual(list(iter_messages(str(self.path))), parsed.messages)
+        self.assertEqual(detect_format(str(self.path)), "muse")
 
     def test_billing_failure_is_not_an_assistant_answer(self) -> None:
         self.corpus.write(
@@ -90,7 +91,7 @@ class MuseHistory(unittest.TestCase):
             ],
         )
         self.assertEqual(
-            list(read_session.iter_messages(str(self.path))),
+            list(iter_messages(str(self.path))),
             [("user", "Check billing")],
         )
 
@@ -133,7 +134,7 @@ class MuseHistory(unittest.TestCase):
                 ),
             ],
         )
-        parsed = recall.parse_muse_session(str(self.path), 0, [])
+        parsed = parse_muse_session(str(self.path), 0, [])
         if parsed is None:
             self.fail("Muse session was not parsed")
         expected = [
@@ -142,9 +143,7 @@ class MuseHistory(unittest.TestCase):
             ("tool", "bash: pwd"),
         ]
         self.assertEqual(parsed.messages, expected)
-        self.assertEqual(
-            list(read_session.iter_messages(str(self.path), tools=True)), expected
-        )
+        self.assertEqual(list(iter_messages(str(self.path), tools=True)), expected)
 
     def test_appended_native_events_match_a_full_rebuild(self) -> None:
         self.corpus.write(

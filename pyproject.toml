@@ -1,0 +1,25 @@
+[project]
+name = "recall"
+version = "0.16.0"
+description = "Search everything you and your coding agents have said and done"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Tyler Laprade" }, { name = "Arjun" }]
+requires-python = ">=3.14"
+dependencies = []
+classifiers = [
+  "Environment :: Console",
+  "Operating System :: MacOS",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3.14",
+]
+
+[project.scripts]
+recall = "recall.cli:main"
+recall-read = "recall.read:main"
+recall-skill = "recall.skill:main"
+
+[build-system]
+requires = ["uv_build"]
+build-backend = "uv_build"

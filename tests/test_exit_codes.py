@@ -1,22 +1,11 @@
-"""Exit codes: what the process says when there is nothing to show.
-
-The callers are agents, not people. A broken index that exited 0 with no
-results would make every one of them conclude nothing about the query exists,
-so "no results" and "cannot read the index" are different exits.
-"""
-
 from __future__ import annotations
 
-import io
-import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import override
 
-import recall
-from support import Corpus, claude_entry, pointed_at
+from support import Corpus, Ran, claude_entry, run_cli
 
 
 class ExitCodes(unittest.TestCase):
@@ -33,25 +22,8 @@ class ExitCodes(unittest.TestCase):
         self.corpus = Corpus(self.tmp / "corpus")
         self.db = str(self.tmp / "index.db")
 
-    def run_main(self, *argv: str) -> tuple[str, str, int | str | None]:
-        """Run main() the way a shell would: stdout, stderr, and the exit code."""
-        saved = sys.argv
-        sys.argv = ["recall.py", *argv]
-        out = io.StringIO()
-        err = io.StringIO()
-        try:
-            with (
-                pointed_at(self.corpus, self.db),
-                redirect_stdout(out),
-                redirect_stderr(err),
-            ):
-                try:
-                    recall.main()
-                except SystemExit as e:
-                    return out.getvalue(), err.getvalue(), e.code
-                return out.getvalue(), err.getvalue(), 0
-        finally:
-            sys.argv = saved
+    def run_main(self, *argv: str) -> Ran:
+        return run_cli(self.corpus, self.db, *argv)
 
     def test_a_query_that_matches_exits_zero(self) -> None:
         self.corpus.claude_session(
@@ -90,21 +62,6 @@ class ExitCodes(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn(f"File: {path}  (transcript gone)", out)
 
-    def test_a_result_from_an_ended_session_or_its_subagent_says_so(self) -> None:
-        session = "55555555-5555-5555-5555-555555555555"
-        path = self.corpus.claude_session(session, [claude_entry("an ended claim")])
-        ended = self.corpus.root / "ended"
-        ended.mkdir()
-        (ended / session).write_text("Sam ended this one.\n")
-        out, _, _ = self.run_main("claim")
-        self.assertIn(f"File: {path}\n    ENDED: Sam ended this one.\n", out)
-        with pointed_at(self.corpus, self.db):
-            subagent = path.with_suffix("") / "subagents" / "agent-1.jsonl"
-            self.assertEqual(
-                recall.ended_note("agent-1", str(subagent)), "Sam ended this one."
-            )
-            self.assertIsNone(recall.ended_note("another", "/work/another.jsonl"))
-
     def test_a_present_transcript_is_not_marked_gone(self) -> None:
         path = self.corpus.claude_session(
             "44444444-4444-4444-4444-444444444444", [claude_entry("a lasting turn")]
@@ -115,12 +72,6 @@ class ExitCodes(unittest.TestCase):
 
 
 class DegradedIndex(unittest.TestCase):
-    """Exit 4: files were skipped while indexing, so the index is partial.
-
-    A 4 replaces the 0 or the 1 a whole index would have given. The one wrong
-    conclusion — "nothing exists" — is exactly what neither may produce.
-    """
-
     _tmp: tempfile.TemporaryDirectory[str]
     tmp: Path
     corpus: Corpus
@@ -134,29 +85,10 @@ class DegradedIndex(unittest.TestCase):
         self.corpus = Corpus(self.tmp / "corpus")
         self.db = str(self.tmp / "index.db")
 
-    def run_main(self, *argv: str) -> tuple[str, str, int | str | None]:
-        """Run main() the way a shell would: stdout, stderr, and the exit code."""
-        saved = sys.argv
-        sys.argv = ["recall.py", *argv]
-        out = io.StringIO()
-        err = io.StringIO()
-        try:
-            with (
-                pointed_at(self.corpus, self.db),
-                redirect_stdout(out),
-                redirect_stderr(err),
-            ):
-                try:
-                    recall.main()
-                except SystemExit as e:
-                    return out.getvalue(), err.getvalue(), e.code
-                return out.getvalue(), err.getvalue(), 0
-        finally:
-            sys.argv = saved
+    def run_main(self, *argv: str) -> Ran:
+        return run_cli(self.corpus, self.db, *argv)
 
     def break_symlink(self, name: str) -> str:
-        """A session file that cannot even be stat'd: glob finds the name,
-        getmtime fails, and the run records the skip."""
         path = self.corpus.claude / "proj" / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.symlink_to("/nonexistent-recall-target")
@@ -174,8 +106,6 @@ class DegradedIndex(unittest.TestCase):
         self.assertIn(broken, err)
 
     def test_no_match_from_a_partial_index_exits_four_not_one(self) -> None:
-        """The missing file might have held the match. Exiting 1 would let
-        the caller conclude nothing exists, which a partial index cannot say."""
         self.corpus.claude_session(
             "22222222-2222-2222-2222-222222222222", [claude_entry("a distinctive turn")]
         )
@@ -210,8 +140,6 @@ class DegradedIndex(unittest.TestCase):
     def test_an_unreadable_file_keeps_its_rows_and_the_run_reports_degraded(
         self,
     ) -> None:
-        """The never-prune rule still holds — the session stays searchable —
-        and the run still says the index is partial."""
         path = self.corpus.claude_session(
             "44444444-4444-4444-4444-444444444444",
             [claude_entry("indexed before the error")],

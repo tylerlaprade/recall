@@ -1,10 +1,3 @@
-"""Sessions whose transcripts are gone: what the index holds for each is written out once, to its own file.
-
-Claude Code deleted transcripts older than 30 days until mid-November, and for those the index is the only copy.
-A rebuilt or lost index would take them with it, so each indexing pass saves any it finds and never touches a file
-it saved before.
-"""
-
 from __future__ import annotations
 
 import sqlite3
@@ -14,8 +7,9 @@ import unittest
 from pathlib import Path
 from typing import override
 
-import recall
-from support import Corpus, claude_entry, connect, pointed_at
+from support import Corpus, claude_entry, connect, settings_for
+
+from recall.index import IndexRun, index_sessions
 
 
 class GoneSessions(unittest.TestCase):
@@ -32,13 +26,13 @@ class GoneSessions(unittest.TestCase):
         self.db = str(Path(self._tmp.name) / "index.db")
         self.gone = self.corpus.root / "gone"
 
-    def index(self, *, force: bool = False) -> recall.IndexRun:
-        with pointed_at(self.corpus, self.db):
-            conn = connect(self.db)
-            try:
-                return recall.index_sessions(conn, force=force)
-            finally:
-                conn.close()
+    def index(self, *, force: bool = False) -> IndexRun:
+        settings = settings_for(self.corpus, self.db)
+        conn = connect(self.db)
+        try:
+            return index_sessions(conn, settings, force=force)
+        finally:
+            conn.close()
 
     def saved(self) -> list[Path]:
         return sorted(self.gone.glob("*.md")) if self.gone.is_dir() else []
@@ -81,12 +75,8 @@ class GoneSessions(unittest.TestCase):
         self.assertIn("# Session 20202020-2020-2020-2020-202020202020\n", text)
         self.assertIn("- Project: /Users/sam/Code/dotfiles\n", text)
         self.assertIn(f"- Transcript was: {path}\n", text)
-        self.assertLess(
-            text.index("first from Sam"), text.index("the agent's answer")
-        )
-        self.assertLess(
-            text.index("the agent's answer"), text.index("second from Sam")
-        )
+        self.assertLess(text.index("first from Sam"), text.index("the agent's answer"))
+        self.assertLess(text.index("the agent's answer"), text.index("second from Sam"))
 
     def test_a_saved_session_is_never_written_again(self) -> None:
         path = self.corpus.claude_session(

@@ -1,22 +1,11 @@
-"""Tests for the Antigravity and OpenCode sources.
-
-These two break assumptions the older sources share. An Antigravity trajectory
-is mostly tool steps, and the typed message arrives wrapped in markup with
-harness blocks appended. OpenCode keeps every session as rows in one SQLite
-database rather than a file each, so it has no mtime of its own and no byte
-offset to resume from.
-"""
-
 from __future__ import annotations
 
 import tempfile
 import unittest
 from collections import Counter
 from pathlib import Path
-from typing import override
+from typing import TYPE_CHECKING, override
 
-import recall
-from recall import Message
 from support import (
     Corpus,
     antigravity_entry,
@@ -24,6 +13,11 @@ from support import (
     contents,
     index,
 )
+
+from recall.values import parse_iso_timestamp
+
+if TYPE_CHECKING:
+    from recall.messages import Message
 
 
 class AntigravityIndexing(unittest.TestCase):
@@ -80,7 +74,7 @@ class AntigravityIndexing(unittest.TestCase):
             row for row in sessions.values() if row[0] == "traj-3"
         ]
         self.assertEqual(source, "antigravity")
-        self.assertEqual(timestamp, recall.parse_iso_timestamp("2026-01-01T00:00:00Z"))
+        self.assertEqual(timestamp, parse_iso_timestamp("2026-01-01T00:00:00Z"))
 
     def test_appended_steps_are_picked_up_without_duplicating_the_old_ones(
         self,

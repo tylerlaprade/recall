@@ -1,11 +1,3 @@
-"""Tests for schema migration.
-
-The index on a working machine is hundreds of megabytes and holds sessions
-whose files were deleted years ago. Upgrading it has to happen in place, with
-every existing row intact — rebuilding is not an option, and losing rows means
-losing the only surviving copy of those conversations.
-"""
-
 from __future__ import annotations
 
 import io
@@ -16,9 +8,18 @@ from contextlib import redirect_stderr
 from pathlib import Path
 from typing import NamedTuple, override
 
-import recall
-from recall import SqlValue, fetch_all, fetch_one, sql_text
 from support import Corpus, claude_entry, index
+
+from recall.index import load_indexed_state, resume_offset
+from recall.schema import (
+    DELETE_SESSION_SQL,
+    SESSION_MESSAGES_SQL,
+    create_schema,
+    delete_messages,
+    migrate_message_columns,
+    migrate_schema,
+)
+from recall.values import SqlValue, fetch_all, fetch_one, sql_count, sql_text
 
 
 class Schema(NamedTuple):
@@ -26,7 +27,6 @@ class Schema(NamedTuple):
     insert: str
 
 
-# The schema as it stood before incremental indexing.
 SCHEMA_0_2_2 = Schema(
     """
     CREATE TABLE sessions (
@@ -45,8 +45,6 @@ SCHEMA_0_2_2 = Schema(
     "INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?)",
 )
 
-# The schema before `source` and `file_path` were added, which the script has
-# always migrated from and still must.
 SCHEMA_0_1_0 = Schema(
     """
     CREATE TABLE sessions (
@@ -69,7 +67,7 @@ def columns(conn: sqlite3.Connection) -> set[str]:
 
 
 def count_sessions(conn: sqlite3.Connection) -> int:
-    return recall.sql_count(conn, "SELECT COUNT(*) FROM sessions")
+    return sql_count(conn, "SELECT COUNT(*) FROM sessions")
 
 
 def first_text(conn: sqlite3.Connection) -> str:
@@ -109,7 +107,7 @@ class Migration(unittest.TestCase):
         conn.execute("INSERT INTO messages VALUES ('sess-a', 'user', 'kept text')")
         conn.commit()
 
-        recall.migrate_schema(conn)
+        migrate_schema(conn)
 
         self.assertLessEqual(
             {"byte_offset", "tail_hash", "parser_version"}, columns(conn)
@@ -119,16 +117,14 @@ class Migration(unittest.TestCase):
         conn.close()
 
     def test_existing_rows_start_without_a_resume_point(self) -> None:
-        """They must be read in full once more rather than resumed from an
-        offset nobody recorded."""
         conn = self.build(
             SCHEMA_0_2_2,
             (("sess-a", "claude", "/gone/a.jsonl", "/work", "slug-a", 1700, 1.0),),
         )
-        recall.migrate_schema(conn)
-        stored = recall.load_indexed_state(conn)["/gone/a.jsonl"]
+        migrate_schema(conn)
+        stored = load_indexed_state(conn)["/gone/a.jsonl"]
         self.assertEqual(
-            recall.resume_offset(
+            resume_offset(
                 "/gone/a.jsonl",
                 stored.byte_offset,
                 stored.tail_hash,
@@ -140,7 +136,7 @@ class Migration(unittest.TestCase):
 
     def test_migrating_from_the_oldest_schema_adds_every_column(self) -> None:
         conn = self.build(SCHEMA_0_1_0, (("sess-a", "/work", "slug-a", 1700, 1.0),))
-        recall.migrate_schema(conn)
+        migrate_schema(conn)
         self.assertLessEqual(
             {"source", "file_path", "byte_offset", "tail_hash", "parser_version"},
             columns(conn),
@@ -149,19 +145,17 @@ class Migration(unittest.TestCase):
 
     def test_migrating_twice_changes_nothing(self) -> None:
         conn = self.build(SCHEMA_0_2_2)
-        recall.migrate_schema(conn)
+        migrate_schema(conn)
         first = columns(conn)
-        recall.migrate_schema(conn)
+        migrate_schema(conn)
         self.assertEqual(columns(conn), first)
         conn.close()
 
     def test_a_half_migrated_database_finishes_upgrading(self) -> None:
-        """Each column is probed on its own, so a database left part way
-        through an earlier upgrade still comes out whole."""
         conn = self.build(SCHEMA_0_2_2)
         conn.execute("ALTER TABLE sessions ADD COLUMN byte_offset INTEGER DEFAULT 0")
         conn.commit()
-        recall.migrate_schema(conn)
+        migrate_schema(conn)
         self.assertLessEqual(
             {"byte_offset", "tail_hash", "parser_version"}, columns(conn)
         )
@@ -183,7 +177,7 @@ class Migration(unittest.TestCase):
             texts = [
                 sql_text(row[0]) for row in fetch_all(conn, "SELECT text FROM messages")
             ]
-            offset = recall.load_indexed_state(conn)[str(path)].byte_offset
+            offset = load_indexed_state(conn)[str(path)].byte_offset
         finally:
             conn.close()
         self.assertEqual(sorted(texts), ["first", "second"])
@@ -198,10 +192,6 @@ def plan(conn: sqlite3.Connection, sql: str) -> str:
 
 
 class SessionIndex(unittest.TestCase):
-    """Reading a session again deletes its old rows first. Found by a scan of
-    the whole table, that cost seconds a session, and over two hours for a
-    full reindex of an 8 GB Mac's history."""
-
     conn: sqlite3.Connection
 
     @override
@@ -219,8 +209,8 @@ class SessionIndex(unittest.TestCase):
         )
 
     def test_a_new_index_finds_a_sessions_rows_without_a_scan(self) -> None:
-        recall.create_schema(self.conn)
-        for sql in (recall.DELETE_SESSION_SQL, recall.SESSION_MESSAGES_SQL):
+        create_schema(self.conn)
+        for sql in (DELETE_SESSION_SQL, SESSION_MESSAGES_SQL):
             with self.subTest(sql=sql):
                 self.assertIn(
                     "USING COVERING INDEX messages_by_session", plan(self.conn, sql)
@@ -229,23 +219,23 @@ class SessionIndex(unittest.TestCase):
     def test_an_index_built_before_it_gains_it(self) -> None:
         self.conn.executescript(SCHEMA_0_2_2.create)
         self.conn.execute("INSERT INTO messages VALUES ('s1', 'user', 'kept text')")
-        recall.create_schema(self.conn)
+        create_schema(self.conn)
         self.assertTrue(self.has_index())
 
     def test_rebuilding_the_message_table_keeps_it(self) -> None:
         self.conn.executescript(SCHEMA_0_2_2.create)
-        recall.create_schema(self.conn)
+        create_schema(self.conn)
         with redirect_stderr(io.StringIO()):
-            recall.migrate_message_columns(self.conn)
+            migrate_message_columns(self.conn)
         self.assertTrue(self.has_index())
 
     def test_deleting_a_session_leaves_the_others(self) -> None:
-        recall.create_schema(self.conn)
+        create_schema(self.conn)
         self.conn.executemany(
             "INSERT INTO messages VALUES (?, 'user', ?)",
             [("s1", "gone soon"), ("s2", "stays"), ("s1", "also gone")],
         )
-        recall.delete_messages(self.conn, "s1")
+        delete_messages(self.conn, "s1")
         self.assertEqual(
             [
                 sql_text(row[0])

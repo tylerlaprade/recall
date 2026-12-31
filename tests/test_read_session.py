@@ -1,15 +1,7 @@
-"""Tests for read_session.py.
-
-Its job is to print the transcript behind a search result, so it has to agree
-with the indexer about which messages exist. When the two drifted, /recall
-could return an excerpt from a message read_session refused to show.
-"""
-
 from __future__ import annotations
 
 import io
 import json
-import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr
@@ -17,11 +9,17 @@ from pathlib import Path
 from typing import TYPE_CHECKING, override
 from urllib.parse import quote
 
-import read_session
-import recall
+from support import Corpus, settings_for
+
+from recall import exits
+from recall.read import SKIP_MARKERS, detect_format, iter_messages, read
+from recall.sources.claude import parse_claude_session
+from recall.sources.codex import CODEX_SKIP_MARKERS, parse_codex_session
+from recall.sources.grok import GROK_SKIP_MARKERS, parse_grok_session
+from recall.transcripts import OPENCODE_PATH_SEP
 
 if TYPE_CHECKING:
-    from recall import JSONObject
+    from recall.values import JSONObject
 
 
 class SharedWithTheIndexer(unittest.TestCase):
@@ -41,29 +39,22 @@ class SharedWithTheIndexer(unittest.TestCase):
                 handle.write(json.dumps(entry) + "\n")
         return path
 
-    def test_one_definition_of_message_text(self) -> None:
-        self.assertIs(read_session.turn_message, recall.turn_message)
-
     def test_windows_source_paths(self) -> None:
         self.assertEqual(
-            read_session.detect_format(r"C:\Users\Sam\.grok\sessions\old\data.jsonl"),
+            detect_format(r"C:\Users\Sam\.grok\sessions\old\data.jsonl"),
             "grok",
         )
         self.assertEqual(
-            read_session.detect_format(
-                r"C:\Users\Sam\antigravity-cli\logs\data.jsonl"
-            ),
+            detect_format(r"C:\Users\Sam\antigravity-cli\logs\data.jsonl"),
             "antigravity",
         )
 
     def test_markers_are_applied_per_source_as_the_indexer_does(self) -> None:
-        self.assertEqual(read_session.SKIP_MARKERS["codex"], recall.CODEX_SKIP_MARKERS)
-        self.assertEqual(read_session.SKIP_MARKERS["grok"], recall.GROK_SKIP_MARKERS)
-        self.assertEqual(read_session.SKIP_MARKERS["claude"], ())
+        self.assertEqual(SKIP_MARKERS["codex"], CODEX_SKIP_MARKERS)
+        self.assertEqual(SKIP_MARKERS["grok"], GROK_SKIP_MARKERS)
+        self.assertEqual(SKIP_MARKERS["claude"], ())
 
     def test_claude_prints_what_the_indexer_stored(self) -> None:
-        """A Claude turn carrying a system-reminder is indexed whole, so it has
-        to be printable. Skipping it here lost the user's own words with it."""
         entries: list[JSONObject] = [
             {
                 "type": "user",
@@ -75,14 +66,12 @@ class SharedWithTheIndexer(unittest.TestCase):
             {"type": "assistant", "message": {"content": "the answer"}},
         ]
         path = self.write("proj/1111.jsonl", entries)
-        parsed = recall.parse_claude_session(str(path), 0, [])
-        printed = list(read_session.iter_messages(str(path)))
+        parsed = parse_claude_session(str(path), 0, [])
+        printed = list(iter_messages(str(path)))
         self.assertEqual(printed, parsed.messages if parsed is not None else None)
         self.assertEqual(len(printed), 2)
 
     def test_claude_keeps_what_the_user_sent_mid_turn(self) -> None:
-        """A message sent while the agent works is stored only as a queued
-        command. Dropping it lost what was said between tool calls."""
         entries: list[JSONObject] = [
             {"type": "user", "cwd": "/w", "message": {"content": "write a tagline"}},
             {"type": "queue-operation", "operation": "enqueue", "content": "too wordy"},
@@ -104,8 +93,8 @@ class SharedWithTheIndexer(unittest.TestCase):
             },
         ]
         path = self.write("proj/2222.jsonl", entries)
-        parsed = recall.parse_claude_session(str(path), 0, [])
-        printed = list(read_session.iter_messages(str(path)))
+        parsed = parse_claude_session(str(path), 0, [])
+        printed = list(iter_messages(str(path)))
         self.assertEqual(printed, parsed.messages if parsed is not None else None)
         self.assertEqual(printed, [("user", "write a tagline"), ("user", "too wordy")])
 
@@ -136,8 +125,8 @@ class SharedWithTheIndexer(unittest.TestCase):
             },
         ]
         path = self.write("sessions/rollout-2026-01-01T00-00-00-abc.jsonl", entries)
-        parsed = recall.parse_codex_session(str(path), 0, [])
-        printed = list(read_session.iter_messages(str(path)))
+        parsed = parse_codex_session(str(path), 0, [])
+        printed = list(iter_messages(str(path)))
         self.assertEqual(printed, parsed.messages if parsed is not None else None)
         self.assertEqual(printed, [("user", "a real question")])
 
@@ -153,8 +142,8 @@ class SharedWithTheIndexer(unittest.TestCase):
         with path.open("w", encoding="utf-8") as handle:
             for entry in entries:
                 handle.write(json.dumps(entry) + "\n")
-        parsed = recall.parse_grok_session(str(path), 0, [])
-        printed = list(read_session.iter_messages(str(path)))
+        parsed = parse_grok_session(str(path), 0, [])
+        printed = list(iter_messages(str(path)))
         self.assertEqual(printed, parsed.messages if parsed is not None else None)
         self.assertEqual(printed, [("user", "a real question")])
 
@@ -177,7 +166,7 @@ class FormatDetection(unittest.TestCase):
             + "\n",
             encoding="utf-8",
         )
-        self.assertEqual(read_session.detect_format(str(path)), "claude")
+        self.assertEqual(detect_format(str(path)), "claude")
 
     def test_codex(self) -> None:
         path = self.tmp / "s.jsonl"
@@ -186,42 +175,33 @@ class FormatDetection(unittest.TestCase):
             + "\n",
             encoding="utf-8",
         )
-        self.assertEqual(read_session.detect_format(str(path)), "codex")
+        self.assertEqual(detect_format(str(path)), "codex")
 
     def test_grok_by_filename(self) -> None:
         path = self.tmp / "chat_history.jsonl"
         path.write_text(
             json.dumps({"type": "user", "content": "hi"}) + "\n", encoding="utf-8"
         )
-        self.assertEqual(read_session.detect_format(str(path)), "grok")
+        self.assertEqual(detect_format(str(path)), "grok")
 
 
 class MissingTranscript(unittest.TestCase):
-    def run_main(self, path: str) -> tuple[str, int | str | None]:
-        saved = sys.argv
-        sys.argv = ["read_session.py", path]
+    def run_main(self, path: str) -> tuple[str, int]:
         err = io.StringIO()
-        try:
-            with redirect_stderr(err):
-                try:
-                    read_session.main()
-                except SystemExit as e:
-                    return err.getvalue(), e.code
-                return err.getvalue(), 0
-        finally:
-            sys.argv = saved
+        with tempfile.TemporaryDirectory() as folder, redirect_stderr(err):
+            settings = settings_for(Corpus(folder), Path(folder, "index.db"))
+            code = read([path], settings)
+        return err.getvalue(), code
 
     def test_a_gone_file_exits_five_with_a_reason(self) -> None:
         err, code = self.run_main("/nonexistent/folder/session.jsonl")
-        self.assertEqual(code, recall.EXIT_TRANSCRIPT_GONE)
-        self.assertEqual(recall.EXIT_TRANSCRIPT_GONE, 5)
+        self.assertEqual(code, exits.TRANSCRIPT_GONE)
+        self.assertEqual(exits.TRANSCRIPT_GONE, 5)
         self.assertIn("Transcript gone: /nonexistent/folder/session.jsonl", err)
 
     def test_a_gone_opencode_database_exits_five(self) -> None:
-        _, code = self.run_main(
-            f"/nonexistent/opencode.db{recall.OPENCODE_PATH_SEP}ses_1"
-        )
-        self.assertEqual(code, recall.EXIT_TRANSCRIPT_GONE)
+        _, code = self.run_main(f"/nonexistent/opencode.db{OPENCODE_PATH_SEP}ses_1")
+        self.assertEqual(code, exits.TRANSCRIPT_GONE)
 
 
 if __name__ == "__main__":

@@ -1,9 +1,27 @@
 # Changelog
 
-Forked from [arjunkmrm/recall](https://github.com/arjunkmrm/recall) at 0.2.2 on
-2026-03-03. Upstream is at 0.4.1 and has moved in a different direction: its
-third source is `pi` where ours is Grok, so the two cannot simply be merged.
-Versions below 0.2.3 are upstream's; from 0.2.3 on they are local.
+This project started from [Arjun's recall](https://github.com/arjunkmrm/recall) 0.2.2 on
+March 3, 2026. The versions before 0.2.3 are his. Both have changed a lot since, and
+neither includes all of the other. His searches Pi, and this one doesn't.
+
+Versions 0.2.3 to 0.15.0 lived in
+[my dotfiles](https://github.com/tylerlaprade/dotfiles) as a skill, so their notes name
+scripts and settings from there.
+
+## 0.16.0
+
+- recall is a program you install with uv. `recall` replaces `scripts/recall.py`,
+  `recall-read` replaces `scripts/read_session.py`, and `recall-skill install` gives the
+  skill to your agents.
+- It runs on Linux as well as macOS.
+- `--host` works over SSH.
+- An optional config file sets where things are kept, which computers to search every
+  time, and folders of notes to show beside sessions. `recall --paths` prints the result.
+- The index has moved from `~/.recall.db` to `~/.local/share/recall/index.db`. Set `index`
+  in the config file to keep using the old one.
+- recall follows `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `XDG_CONFIG_HOME` and `XDG_DATA_HOME`.
+- `mirror.py` stayed in my dotfiles. Copies of another computer's history can come from
+  any tool that copies files, such as rsync.
 
 ## 0.15.0 — 2026-12-18
 
