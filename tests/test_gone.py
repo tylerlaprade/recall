@@ -41,7 +41,7 @@ class GoneSessions(unittest.TestCase):
         self.corpus.claude_session(
             "10101010-1010-1010-1010-101010101010", [claude_entry("still on disk")]
         )
-        self.assertEqual(self.index().saved_gone, 0)
+        self.assertEqual(self.index().gone.saved, 0)
         self.assertEqual(self.saved(), [])
 
     def test_a_gone_transcript_is_saved_with_its_id_date_project_and_messages_in_order(
@@ -65,7 +65,7 @@ class GoneSessions(unittest.TestCase):
         )
         self.index()
         path.unlink()
-        self.assertEqual(self.index().saved_gone, 1)
+        self.assertEqual(self.index().gone.saved, 1)
         [saved] = self.saved()
         self.assertRegex(
             saved.name,
@@ -87,7 +87,7 @@ class GoneSessions(unittest.TestCase):
         self.index()
         [saved] = self.saved()
         saved.write_text("Sam's own notes on this one\n")
-        self.assertEqual(self.index(force=True).saved_gone, 0)
+        self.assertEqual(self.index(force=True).gone.saved, 0)
         self.assertEqual(saved.read_text(), "Sam's own notes on this one\n")
 
     def test_a_saved_session_outlives_its_index(self) -> None:
@@ -127,7 +127,7 @@ class GoneSessions(unittest.TestCase):
             conn.commit()
         finally:
             conn.close()
-        self.assertEqual(self.index().saved_gone, 1)
+        self.assertEqual(self.index().gone.saved, 1)
         [saved] = self.saved()
         self.assertEqual(saved.name, "undated_claude_Code_60606060.md")
 

@@ -79,7 +79,7 @@ def from_home(folder: str) -> str:
     home = str(Path.home())
     if not inside(folder, home):
         return folder
-    return f"~{folder.removeprefix(home)}"
+    return f"~{folder.removeprefix(home)}".replace(os.sep, "/")
 
 
 class Arguments(argparse.Namespace):
@@ -209,9 +209,14 @@ def report_run(run: IndexRun, seconds: float, settings: Settings) -> None:
             f"Indexed {counted(run.indexed, 'session')} in {seconds:.1f}s",
             file=sys.stderr,
         )
-    if run.saved_gone > 0:
+    if run.gone.saved > 0:
         print(
-            f"Saved {counted(run.saved_gone, 'session')} whose transcripts are gone to {settings.gone}",
+            f"Saved {counted(run.gone.saved, 'session')} whose transcripts are gone to {settings.gone}",
+            file=sys.stderr,
+        )
+    if run.gone.failures != ():
+        print(
+            f"Could not save the text of {counted(len(run.gone.failures), 'deleted session')} to {settings.gone}, so only the index has it: {run.gone.failures[0]}",
             file=sys.stderr,
         )
     if run.skipped != []:

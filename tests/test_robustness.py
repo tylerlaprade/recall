@@ -213,6 +213,16 @@ class DeletedConversations(HomeCase):
                 longest = max(len(os.fsencode(each.name)) for each in saved)
                 self.assertLessEqual(longest, MAX_STEM_BYTES + len(".md"))
 
+    def test_text_that_cannot_be_saved_does_not_stop_the_search(self) -> None:
+        path = self.corpus.claude_session(f"{UUID}8", [claude_entry("zebrafish")])
+        self.recall("zebrafish")
+        path.unlink()
+        self.settings.gone.write_text("a file where the folder belongs")
+        out, err, code = self.recall("zebrafish")
+        self.assertEqual(code, 0, err)
+        self.assertIn("(transcript gone)", out)
+        self.assertIn("Could not save the text of 1 deleted session to", err)
+
     def test_a_path_that_never_held_one_is_not_called_deleted(self) -> None:
         _, err, code = self.read("/nowhere/typo.jsonl")
         self.assertEqual(code, exits.USAGE)

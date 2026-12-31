@@ -23,6 +23,7 @@ scripts and settings from there.
 - One damaged transcript no longer stops every search. recall skips the line or the file,
   names it and exits 4.
 - A new file with the name of a deleted conversation no longer replaces it.
+- When recall can't save a deleted conversation's text, it says so and still searches.
 - Parentheses work in a search. A search that can't be read exits 2, not 1.
 - `--days`, the order of the list and the date shown go by a session's last message, not its
   first.

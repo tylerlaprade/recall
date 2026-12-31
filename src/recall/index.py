@@ -9,7 +9,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
-from recall.gone import save_gone_sessions
+from recall.gone import GoneSaves, save_gone_sessions
 from recall.query import spaced
 from recall.scan import ScannedFile, resumable, scan_session_files
 from recall.schema import (
@@ -175,7 +175,7 @@ def claim_session_id(
 class IndexRun(NamedTuple):
     indexed: int
     skipped: list[Skip]
-    saved_gone: int = 0
+    gone: GoneSaves = GoneSaves()
     current: bool = True
 
 
@@ -311,7 +311,7 @@ def index_sessions(
     for scanned in on_disk:
         if index_file(conn, scanned, existing.get(scanned.path), claimed_by, skipped):
             indexed += 1
-    saved_gone = save_gone_sessions(
+    gone = save_gone_sessions(
         conn, {scanned.path for scanned in on_disk}, settings.gone
     )
 
@@ -320,7 +320,7 @@ def index_sessions(
         conn.execute("INSERT INTO messages(messages) VALUES('optimize')")
     conn.commit()
 
-    return IndexRun(indexed, skipped, saved_gone)
+    return IndexRun(indexed, skipped, gone)
 
 
 @contextmanager
