@@ -60,7 +60,8 @@ recall-read --pretty "/home/sam/.codex/sessions/2026/12/22/rollout-….jsonl"
 ```
 
 recall indexes the messages and a short form of each tool call, such as the command or the
-file path. It leaves out what the tools printed.
+file path. It leaves out what the tools printed. [How it works](docs/how-it-works.md)
+explains the index.
 
 ## Deleted conversations
 
@@ -106,10 +107,8 @@ Delete that folder if you don't want them.
 
 ## Credit
 
-This started as a fork of [Arjun's recall](https://github.com/arjunkmrm/recall), and the
-idea and the first version are his. Use his if you also want to search Pi, or if you want
-a skill you can add with `npx`. [The changelog](CHANGELOG.md) says what has changed here
-since, and [how it works](docs/how-it-works.md) explains the index.
+recall grew out of [Arjun's recall](https://github.com/arjunkmrm/recall). The idea and the
+first version are his.
 
 ## License
 

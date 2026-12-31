@@ -1,8 +1,7 @@
 # Changelog
 
 This project started from [Arjun's recall](https://github.com/arjunkmrm/recall) 0.2.2 on
-March 3, 2026. The versions before 0.2.3 are his. Both have changed a lot since, and
-neither includes all of the other. His searches Pi, and this one doesn't.
+March 3, 2026. The versions before 0.2.3 are his.
 
 Versions 0.2.3 to 0.15.0 lived in
 [my dotfiles](https://github.com/tylerlaprade/dotfiles) as a skill, so their notes name
