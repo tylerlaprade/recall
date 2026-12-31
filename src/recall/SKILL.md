@@ -79,4 +79,7 @@ Go to the project folder shown in the result, then use its ID:
 - Every double quote and every grouping parenthesis needs its pair.
 - Symbols are ignored: `a & b` finds the same sessions as `a b`.
 - `NOT` goes between two searches, as in `retry NOT timeout`. It can't come first.
+- `recall --forget ID` removes what recall still holds of a deleted session, for good. Give
+  a folder instead to remove every deleted session that ran there. Run it only when the
+  user asks.
 - `recall --paths` prints every place recall reads from and writes to.

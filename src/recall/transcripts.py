@@ -37,6 +37,7 @@ Skip = tuple[str, str]
 
 
 UNIQUE_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE)
+PATH_DIGEST = re.compile(r"@[0-9a-f]{8}$")
 
 
 TAIL_WINDOW = 4096

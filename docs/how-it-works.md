@@ -46,6 +46,14 @@ days. `--days` and the date beside each result go by the last message too.
 Chinese, Japanese and Korean text often has no spaces between words, so recall also indexes
 it one character at a time and searches for the characters side by side.
 
+## Forgetting a conversation
+
+A conversation stays searchable after its transcript is deleted. `recall --forget` takes a
+session's ID, or the folder it ran in, and removes what recall still holds: the rows in the
+index and the saved copy. A conversation whose transcript is still on disk is kept, because
+the next search would index it again, and `--forget` then exits 1. It works on this
+computer only.
+
 ## When something is missing
 
 A search that couldn't read everything never looks like a search that found nothing:

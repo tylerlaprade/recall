@@ -34,6 +34,9 @@ scripts and settings from there.
 - A search that had to wait too long for another recall, or met a folder it couldn't open,
   exits 4.
 - Chinese, Japanese and Korean words are found inside a sentence.
+- `--forget SESSION_OR_FOLDER` removes a deleted conversation from the index and from the
+  saved ones, by its ID or by the folder it ran in. A conversation whose transcript is
+  still on disk is kept.
 - Codex's archived sessions and Muse Code's subagents are searched.
 - The first run after upgrading rebuilds the index and reads every session again.
 - `mirror.py` stayed in my dotfiles. Copies of another computer's history can come from

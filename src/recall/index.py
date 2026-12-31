@@ -384,6 +384,24 @@ def index_sessions(
     return IndexRun(indexed, skipped, gone)
 
 
+def connect_index(index: Path) -> sqlite3.Connection:
+    old_umask = os.umask(0o077)
+    try:
+        conn = sqlite3.connect(str(index))
+    finally:
+        os.umask(old_umask)
+    index.chmod(0o600)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    return conn
+
+
+def prepare_index(conn: sqlite3.Connection) -> None:
+    create_schema(conn)
+    migrate_schema(conn)
+    migrate_message_columns(conn)
+
+
 @contextmanager
 def open_index(
     settings: Settings, *, reindex: bool
@@ -391,19 +409,10 @@ def open_index(
     settings.index.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with ExitStack() as resources:
         with index_lock(settings.index) as have_lock:
-            old_umask = os.umask(0o077)
-            try:
-                conn = sqlite3.connect(str(settings.index))
-                resources.callback(conn.close)
-            finally:
-                os.umask(old_umask)
-            settings.index.chmod(0o600)
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA synchronous=NORMAL")
+            conn = connect_index(settings.index)
+            resources.callback(conn.close)
             if have_lock:
-                create_schema(conn)
-                migrate_schema(conn)
-                migrate_message_columns(conn)
+                prepare_index(conn)
                 run = index_sessions(conn, settings, force=reindex)
             elif has_schema(conn):
                 run = IndexRun(0, [], current=False)

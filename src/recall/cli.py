@@ -4,15 +4,16 @@ import argparse
 import hashlib
 import json
 import os
-import re
 import sqlite3
 import sys
 import time
+from contextlib import closing
 from copy import copy
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING
 
 from recall import exits
+from recall.forgetting import Forgetting, forget_sessions
 from recall.hosts import (
     ALL_HOSTS,
     HostError,
@@ -20,7 +21,13 @@ from recall.hosts import (
     hosts_named,
     run_on,
 )
-from recall.index import IndexRun, open_index
+from recall.index import (
+    IndexRun,
+    connect_index,
+    index_lock,
+    open_index,
+    prepare_index,
+)
 from recall.listing import (
     Listing,
     Shown,
@@ -43,7 +50,7 @@ from recall.search import (
 )
 from recall.settings import Settings, load_settings
 from recall.sources.registry import SOURCES
-from recall.transcripts import UNIQUE_ID, Skip, transcript_exists
+from recall.transcripts import PATH_DIGEST, UNIQUE_ID, Skip, transcript_exists
 from recall.values import counted, session_path, sql_count
 
 if TYPE_CHECKING:
@@ -52,7 +59,6 @@ if TYPE_CHECKING:
 MAX_NAMED_SKIPS = 10
 NO_SUCH_COMMAND = 127
 ROOM_FOR_COPIES = 3
-PATH_DIGEST = re.compile(r"@[0-9a-f]{8}$")
 
 
 def report_skipped(skipped: list[Skip]) -> None:
@@ -90,6 +96,12 @@ def project_folder(given: str) -> str:
         raise argparse.ArgumentTypeError(str(error)) from error
 
 
+def session_or_folder(given: str) -> str:
+    if readable(given) == "":
+        raise argparse.ArgumentTypeError("must name a session or a folder")
+    return given
+
+
 def from_home(folder: str) -> str:
     if not inside(folder, str(Path.home())):
         return folder
@@ -107,6 +119,7 @@ class Arguments(argparse.Namespace):
     host: list[str] | None
     json: bool
     paths: bool
+    forget: str | None
 
 
 def parse_arguments(argv: Sequence[str] | None) -> Arguments:
@@ -172,7 +185,17 @@ def parse_arguments(argv: Sequence[str] | None) -> Arguments:
         action="store_true",
         help="print, as JSON, every place recall reads from and writes to",
     )
+    parser.add_argument(
+        "--forget",
+        type=session_or_folder,
+        metavar="SESSION_OR_FOLDER",
+        help="remove what recall still holds of a deleted session, by its ID, or of every deleted session that ran in a folder. --source and --project narrow it",
+    )
     args = parser.parse_args(argv, namespace=Arguments())
+    options: dict[str, object] = vars(args)
+    given = {name for name in options if options[name] != parser.get_default(name)}
+    if args.forget is not None and not given <= {"forget", "source", "project"}:
+        parser.error("--forget can be combined only with --source and --project")
     if args.json and args.host is not None:
         parser.error("--json reports this machine only, so it takes no --host")
     return args
@@ -437,8 +460,35 @@ def paths_json(settings: Settings) -> str:
     )
 
 
+def forget_here(target: str, args: Arguments, settings: Settings) -> int:
+    asked = Forgetting(target, project_folder(target), args.source, args.project)
+    try:
+        settings.index.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with index_lock(settings.index) as have_lock:
+            if not have_lock:
+                print("Nothing was forgotten. Try again.", file=sys.stderr)
+                return exits.DEGRADED_INDEX
+            with closing(connect_index(settings.index)) as conn:
+                prepare_index(conn)
+                forgotten = forget_sessions(conn, settings.gone, asked)
+    except (sqlite3.Error, OSError) as error:
+        print(f"Could not forget {target}: {error}", file=sys.stderr)
+        return exits.BROKEN_INDEX
+    for session_id in forgotten.removed:
+        print(f"Forgot {session_id}")
+    for session_id in forgotten.on_disk:
+        print(f"Kept {session_id}: its transcript is still on disk", file=sys.stderr)
+    if forgotten.on_disk != []:
+        return exits.NO_RESULTS
+    if forgotten.removed == []:
+        print(f"recall holds nothing from {target}", file=sys.stderr)
+    return 0
+
+
 def run(argv: Sequence[str] | None, settings: Settings) -> int:
     args = parse_arguments(argv)
+    if args.forget is not None:
+        return forget_here(args.forget, args, settings)
     if args.paths:
         print(paths_json(settings))
         return 0
