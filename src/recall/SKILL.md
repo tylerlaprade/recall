@@ -76,6 +76,7 @@ Go to the project folder shown in the result, then use its ID:
   `denied`. Tool output is not indexed.
 - Antigravity records no project folder, so `--project` leaves its sessions out.
 - A word with punctuation, such as `claude-code`, is searched as a phrase.
-- Every parenthesis needs its pair. To search for a lone one, put it in double quotes.
+- Every double quote and every grouping parenthesis needs its pair.
+- Symbols are ignored: `a & b` finds the same sessions as `a b`.
 - `NOT` goes between two searches, as in `retry NOT timeout`. It can't come first.
 - `recall --paths` prints every place recall reads from and writes to.

@@ -47,12 +47,41 @@ def claude_turn(entry: JSONObject) -> tuple[str, JSONValue] | None:
     return role, entry.get("content", "")
 
 
-REMINDERS = r"(?:<system-reminder>(?:(?!</system-reminder>).)*</system-reminder>\s*)+"
+REMINDER = "<system-reminder>"
 
 
-CLAUDE_REMINDER = re.compile(
-    rf"^\s*{REMINDERS}|{REMINDERS}\Z", re.DOTALL | re.MULTILINE
-)
+REMINDER_END = "</system-reminder>"
+
+
+REMINDER_LINE = re.compile(rf"^[ \t]*{REMINDER}", re.MULTILINE)
+
+
+SPACE = re.compile(r"\s*")
+
+
+def without_leading_reminders(text: str) -> str:
+    kept: list[str] = []
+    position = 0
+    while True:
+        again = position > 0 and text.startswith(REMINDER, position)
+        found = None if again else REMINDER_LINE.search(text, position)
+        start = position if again or found is None else found.start()
+        end = text.find(REMINDER_END, start)
+        if end < 0 or (found is None and not again):
+            return "".join([*kept, text[position:]])
+        kept.append(text[position:start])
+        after = SPACE.match(text, end + len(REMINDER_END))
+        position = len(text) if after is None else after.end()
+
+
+def without_trailing_reminders(text: str) -> str:
+    kept = text.rstrip()
+    while kept.endswith(REMINDER_END):
+        start = kept.rfind(REMINDER)
+        if start < 0 or kept.find(REMINDER_END, start) + len(REMINDER_END) < len(kept):
+            return kept
+        kept = kept[:start].rstrip()
+    return kept
 
 
 HARNESS_ORIGINS = ("", "task-notification")
@@ -68,7 +97,9 @@ def claude_message(entry: JSONObject) -> Message | None:
     message = turn_message(*turn)
     if message is None or message[0] != "user" or "<system-reminder>" not in message[1]:
         return message
-    return turn_message("user", CLAUDE_REMINDER.sub("", message[1]).rstrip())
+    return turn_message(
+        "user", without_trailing_reminders(without_leading_reminders(message[1]))
+    )
 
 
 CLAUDE_CALL_BLOCKS = ("tool_use", "server_tool_use")

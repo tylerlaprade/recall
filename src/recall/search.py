@@ -8,7 +8,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, NamedTuple
 
 from recall.messages import TOOL_ROLE
-from recall.query import QueryError, fts_query, rejoined
+from recall.query import ADVICE, QueryError, fts_query, rejoined
 from recall.values import (
     Row,
     SqlValue,
@@ -25,10 +25,10 @@ if TYPE_CHECKING:
 FTS_ERROR = "fts5: "
 
 
-SECONDS_PER_DAY = 86400
+MS_PER_DAY = 86_400_000
 
 
-MS_PER_DAY = SECONDS_PER_DAY * 1000
+MOST = 2**62
 
 
 class ToolRows(StrEnum):
@@ -58,7 +58,7 @@ class Result(NamedTuple):
 
 def scope_params(scope: Scope) -> dict[str, SqlValue]:
     cutoff = (
-        int((time.time() - scope.days * SECONDS_PER_DAY) * 1000)
+        min(max(int(time.time() * 1000) - scope.days * MS_PER_DAY, -MOST), MOST)
         if scope.days is not None and scope.days != 0
         else None
     )
@@ -91,7 +91,7 @@ LIST_SQL = """
 
 
 RANKED_SQL = """
-    SELECT session_id, MIN(rank) as best_rank
+    SELECT session_id, MIN(rank) as best_rank, rowid
     FROM messages
     WHERE messages MATCH :query
         AND (:only_role IS NULL OR role = :only_role)
@@ -103,7 +103,7 @@ RANKED_SQL = """
 
 
 FILTERED_RANKED_SQL = """
-    SELECT session_id, MIN(rank) as best_rank
+    SELECT session_id, MIN(rank) as best_rank, rowid
     FROM messages
     WHERE messages MATCH :query
         AND (:only_role IS NULL OR role = :only_role)
@@ -122,10 +122,7 @@ FILTERED_RANKED_SQL = """
 
 EXCERPT_SQL = """
     SELECT role, snippet(messages, -1, '**', '**', '...', 20) FROM messages
-    WHERE messages MATCH :query AND session_id = :session_id
-        AND (:only_role IS NULL OR role = :only_role)
-        AND (:skip_role IS NULL OR role != :skip_role)
-    LIMIT 1
+    WHERE messages MATCH :query AND rowid = :best
 """
 
 
@@ -153,11 +150,12 @@ def check_query(query: str) -> None:
                 (fts_query(query),),
             )
         except sqlite3.OperationalError as error:
-            raise QueryError(str(error).removeprefix(FTS_ERROR)) from error
+            reason = str(error).removeprefix(FTS_ERROR)
+            raise QueryError(f"{reason}. {ADVICE}") from error
 
 
 def list_sessions(conn: sqlite3.Connection, scope: Scope) -> list[Result]:
-    params = {**scope_params(scope), "limit": scope.limit}
+    params = {**scope_params(scope), "limit": min(scope.limit, MOST)}
     return [
         Result(
             sql_text(session_id),
@@ -190,18 +188,22 @@ def blended_rank(rank: float, timestamp: int, now_ms: float) -> float:
     return rank * (1 + RECENCY_WEIGHT * recency_boost)
 
 
-def search(conn: sqlite3.Connection, query: str, scope: Scope) -> list[Result]:
-    query = fts_query(query)
+class Match(NamedTuple):
+    result: Result
+    best: int
+
+
+def matches(conn: sqlite3.Connection, query: str, scope: Scope) -> list[Match]:
     filters = scope_params(scope)
     filtered = any(value is not None for value in filters.values())
     roles = role_params(scope.tools)
-    params = {**filters, **roles, "query": query, "limit": scope.limit * 3}
+    params = {**filters, **roles, "query": query, "limit": min(scope.limit * 3, MOST)}
 
     ranked = fetch_scoped(conn, FILTERED_RANKED_SQL if filtered else RANKED_SQL, params)
 
-    results: list[Result] = []
+    found: list[Match] = []
     now_ms = time.time() * 1000
-    for session_id_value, rank in ranked:
+    for session_id_value, rank, best in ranked:
         session_id = sql_text(session_id_value)
         meta = fetch_one(
             conn,
@@ -211,33 +213,40 @@ def search(conn: sqlite3.Connection, query: str, scope: Scope) -> list[Result]:
         if meta is None:
             continue
         source, file_path, project, slug, timestamp = meta
-        results.append(
-            Result(
-                session_id,
-                sql_text(source),
-                sql_text(file_path),
-                sql_text(project),
-                sql_text(slug),
-                sql_int(timestamp),
-                "",
-                blended_rank(sql_float(rank), sql_int(timestamp), now_ms),
+        found.append(
+            Match(
+                Result(
+                    session_id,
+                    sql_text(source),
+                    sql_text(file_path),
+                    sql_text(project),
+                    sql_text(slug),
+                    sql_int(timestamp),
+                    "",
+                    blended_rank(sql_float(rank), sql_int(timestamp), now_ms),
+                ),
+                sql_int(best),
             )
         )
 
-    results.sort(key=lambda result: result.rank)
+    return sorted(found, key=lambda match: match.result.rank)
 
+
+def search(conn: sqlite3.Connection, query: str, scope: Scope) -> list[Result]:
+    query = fts_query(query)
     return [
-        result._replace(excerpt=excerpt_for(conn, query, result.session_id, roles))
-        for result in results[: scope.limit]
+        match.result._replace(excerpt=excerpt_for(conn, query, match.best))
+        for match in matches(conn, query, scope)[: scope.limit]
     ]
 
 
-def excerpt_for(
-    conn: sqlite3.Connection, query: str, session_id: str, roles: Mapping[str, SqlValue]
-) -> str:
-    row = fetch_one(
-        conn, EXCERPT_SQL, {**roles, "query": query, "session_id": session_id}
-    )
+def every_match(conn: sqlite3.Connection, query: str, scope: Scope) -> list[Result]:
+    whole = scope._replace(limit=MOST)
+    return [match.result for match in matches(conn, fts_query(query), whole)]
+
+
+def excerpt_for(conn: sqlite3.Connection, query: str, best: int) -> str:
+    row = fetch_one(conn, EXCERPT_SQL, {"query": query, "best": best})
     if row is None:
         return ""
     role, snippet = sql_text(row[0]), rejoined(sql_text(row[1]))

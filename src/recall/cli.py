@@ -36,6 +36,7 @@ from recall.search import (
     Scope,
     ToolRows,
     check_query,
+    every_match,
     inside,
     list_sessions,
     search,
@@ -181,13 +182,28 @@ def unreadable(host: str) -> Listing:
     return Listing(host, "", "Found", 0, 0, [], "", exits.BROKEN_INDEX)
 
 
-def search_here(args: Arguments, limit: int, settings: Settings) -> Listing:
+def own_matches(
+    query: str, scope: Scope, conn: sqlite3.Connection, settings: Settings
+) -> frozenset[str]:
+    return frozenset(
+        conversation(conn, result)
+        for result in every_match(conn, query, scope)
+        if copied_from(result.file_path, settings.copies) is None
+    )
+
+
+def search_here(
+    args: Arguments, limit: int, settings: Settings, *, name_all: bool = False
+) -> Listing:
     t0 = time.time()
     try:
         with open_index(settings, reindex=args.reindex) as (conn, run):
             scope = Scope(args.project, args.days, args.source, limit, args.tools)
             report_run(run, time.time() - t0, settings)
-            return search_index(args.query, scope, conn, run, settings)
+            listing = search_index(args.query, scope, conn, run, settings)
+            if not name_all or args.query in {None, ""} or len(listing.shown) < limit:
+                return listing
+            return listing._replace(own=own_matches(args.query, scope, conn, settings))
     except (sqlite3.Error, OSError) as e:
         print(f"Cannot use the index at {settings.index}: {e}", file=sys.stderr)
         return unreadable(settings.hostname)
@@ -359,6 +375,10 @@ def deeper(
         else answer_from(host, only_searching, limit, settings)
     )
     if after is None or after.exit_code == exits.BROKEN_INDEX:
+        print(
+            f"recall: could not get every result from {before.host}, so some may be missing",
+            file=sys.stderr,
+        )
         return None
     return before._replace(shown=after.shown)
 
@@ -369,7 +389,7 @@ def search_everywhere(
     if hosts == []:
         return [search_here(args, args.limit, settings)], 0
     depth = args.limit * ROOM_FOR_COPIES
-    here = search_here(args, depth, settings)
+    here = search_here(args, depth, settings, name_all=True)
     answers: dict[str | None, Listing] = {None: here}
     machines = {(here.host, here.index_id)}
     unsearched: set[str | None] = set()
@@ -436,7 +456,7 @@ def run(argv: Sequence[str] | None, settings: Settings) -> int:
             check_query(args.query)
         except QueryError as error:
             print(
-                f"recall: cannot search for {args.query}: {error}. Put double quotes around a word to search for it as it is.",
+                f"recall: cannot search for {args.query}: {error}.",
                 file=sys.stderr,
             )
             return exits.USAGE

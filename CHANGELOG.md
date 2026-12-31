@@ -23,14 +23,15 @@ scripts and settings from there.
 - One damaged transcript no longer stops every search. recall skips the line or the file,
   names it and exits 4.
 - A new file with the name of a deleted conversation no longer replaces it.
+- A deleted conversation that comes back, grows and is deleted again is saved whole.
 - When recall can't save a deleted conversation's text, it says so and still searches.
 - Parentheses work in a search. A search or a config file that can't be read exits 2, not 1,
   and a crash exits 3.
 - `--days`, the order of the list and the date shown go by a session's last message, not its
   first.
 - `--project` means that folder and what's inside it, so `api` no longer brings in `api-old`.
-- `--host` leaves out a copy only when the same conversation is found on the computer it
-  came from, so nothing is lost when that computer is away or has deleted it.
+- `--host` leaves out a copy only when the search also finds that conversation in a
+  computer's own history, so nothing is lost when a computer is away or has deleted it.
 - A search that had to wait too long for another recall, or met a folder it couldn't open,
   exits 4.
 - Chinese, Japanese and Korean words are found inside a sentence.

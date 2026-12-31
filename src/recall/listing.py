@@ -32,14 +32,18 @@ class Listing(NamedTuple):
     shown: list[Shown]
     nothing_found: str
     exit_code: int
+    own: frozenset[str] = frozenset()
 
 
 def without_copies(listing: Listing, elsewhere: Collection[str], limit: int) -> Listing:
-    kept = [
-        each
-        for each in listing.shown
-        if each.copied_from is None or each.conversation not in elsewhere
-    ]
+    seen = {*elsewhere}
+    kept: list[Shown] = []
+    for each in listing.shown:
+        if each.copied_from is None or each.conversation not in seen:
+            seen.add(each.conversation)
+            kept.append(each)
+    if kept == [] and listing.shown != []:
+        return listing._replace(shown=[], nothing_found="No other sessions found")
     return listing._replace(shown=kept[:limit])
 
 
@@ -49,7 +53,7 @@ def each_conversation_once(whole: Sequence[Listing], limit: int) -> list[Listing
         for listing in whole
         for each in listing.shown
         if each.copied_from is None
-    }
+    }.union(*(listing.own for listing in whole))
     listings: list[Listing] = []
     for listing in whole:
         listings.append(without_copies(listing, elsewhere, limit))
@@ -102,6 +106,7 @@ def print_listing(
 
 def listing_json(listing: Listing) -> str:
     fields = listing._asdict()
+    del fields["own"]
     fields["shown"] = [
         {
             **each.result._asdict(),

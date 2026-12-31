@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import sqlite3
 import stat
 import tempfile
@@ -82,6 +83,7 @@ class GoneSessions(unittest.TestCase):
         path = self.corpus.claude_session(
             "30303030-3030-3030-3030-303030303030", [claude_entry("keep me")]
         )
+        os.utime(path, (1, 1))
         self.index()
         path.unlink()
         self.index()

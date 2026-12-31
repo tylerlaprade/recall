@@ -8,7 +8,7 @@ from contextlib import closing
 from typing import TYPE_CHECKING
 
 from recall import exits
-from recall.gone import gone_file_name
+from recall.gone import gone_file_name, saved_in, without_date
 from recall.notes import notes_on
 from recall.settings import load_settings
 from recall.sources.opencode import opencode_messages
@@ -153,9 +153,11 @@ def saved_as(path: str, settings: Settings) -> Path | None:
     if row is None:
         return None
     session_id, source, project, timestamp = row
-    return settings.gone / gone_file_name(
+    name = gone_file_name(
         sql_text(session_id), sql_text(source), sql_text(project), sql_int(timestamp)
     )
+    saved = saved_in(settings.gone).get(without_date(name))
+    return settings.gone / (name if saved is None else saved.name)
 
 
 def report_missing(path: str, settings: Settings) -> int:

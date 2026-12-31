@@ -142,47 +142,64 @@ def load_indexed_state(conn: sqlite3.Connection) -> dict[str, Indexed]:
     }
 
 
-def continues(
-    conn: sqlite3.Connection, session_id: str, messages: list[Message]
+def holds(
+    conn: sqlite3.Connection,
+    session_id: str,
+    parser_version: int,
+    messages: list[Message],
 ) -> bool:
     kept = [
         (sql_text(role), sql_text(text))
         for role, text in fetch_all(conn, SESSION_MESSAGES_SQL, (session_id,))
     ]
-    return messages[: len(kept)] == kept
-
-
-def belongs_to(
-    conn: sqlite3.Connection, parsed: ParsedSession, former: Indexed | None
-) -> bool:
-    session_id = parsed.metadata.session_id
-    if continues(conn, session_id, parsed.messages):
+    if messages[: len(kept)] == kept:
         return True
-    read_by_older_rules = former is not None and former.parser_version < PARSER_VERSION
-    return read_by_older_rules and UNIQUE_ID.search(session_id) is not None
+    return (
+        parser_version < PARSER_VERSION
+        and UNIQUE_ID.search(session_id) is not None
+        and len(messages) >= len(kept)
+        and kept[-1] in messages
+    )
+
+
+class Known(NamedTuple):
+    rows: dict[str, Indexed]
+    owners: dict[str, str]
+    twins: dict[str, list[str]]
+
+    def parser_version(self, path: str) -> int:
+        row = self.rows.get(path)
+        return PARSER_VERSION if row is None else row.parser_version
 
 
 def claim_session_id(
     conn: sqlite3.Connection,
     parsed: ParsedSession,
     prior: Indexed | None,
-    existing: dict[str, Indexed],
-    claimed_by: dict[str, str],
+    known: Known,
 ) -> str:
     session_id, fpath = parsed.metadata.session_id, parsed.metadata.file_path
-    owner = claimed_by.get(session_id)
+    owner = known.owners.get(session_id)
     if owner is not None and owner != fpath:
         if (
             prior is not None
             or transcript_exists(owner)
-            or not belongs_to(conn, parsed, existing.get(owner))
+            or not holds(conn, session_id, known.parser_version(owner), parsed.messages)
         ):
             digest = hashlib.sha256(fpath.encode("utf-8")).hexdigest()[:8]
             session_id = f"{session_id}@{digest}"
         else:
             delete_messages(conn, session_id)
-    claimed_by[session_id] = fpath
+    known.owners[session_id] = fpath
     return session_id
+
+
+def forget_twins(conn: sqlite3.Connection, parsed: ParsedSession, known: Known) -> None:
+    for path in known.twins.get(parsed.metadata.file_path, ()):
+        twin = known.rows[path]
+        if holds(conn, twin.session_id, twin.parser_version, parsed.messages):
+            forget(conn, twin.session_id)
+            del known.owners[twin.session_id]
 
 
 class IndexRun(NamedTuple):
@@ -256,11 +273,10 @@ def record_full_read(
 def index_file(
     conn: sqlite3.Connection,
     scanned: ScannedFile,
-    existing: dict[str, Indexed],
-    claimed_by: dict[str, str],
+    known: Known,
     skipped: list[Skip],
 ) -> bool:
-    prior = existing.get(scanned.path)
+    prior = known.rows.get(scanned.path)
     mtime = current_mtime(scanned, skipped)
     if mtime is None:
         return False
@@ -291,7 +307,8 @@ def index_file(
         session_id = prior.session_id
         record_tail_read(conn, prior, result.metadata, resume_point)
     else:
-        session_id = claim_session_id(conn, result, prior, existing, claimed_by)
+        forget_twins(conn, result, known)
+        session_id = claim_session_id(conn, result, prior, known)
         if prior is None:
             delete_messages(conn, session_id)
         record_full_read(conn, session_id, result.metadata, resume_point)
@@ -303,19 +320,31 @@ def index_file(
     return True
 
 
-def paths_read_twice(existing: dict[str, Indexed], on_disk: set[str]) -> list[str]:
-    left = [path for path in existing if path not in on_disk and Path(path).exists()]
-    if left == []:
-        return []
-    read_as = {os.path.realpath(path): path for path in on_disk}
-    twice: list[str] = []
-    for path in left:
-        now = read_as.get(os.path.realpath(path))
-        if now is not None:
-            twice.append(path)
-            if now in existing and now not in twice:
-                twice.append(now)
-    return twice
+def file_identity(path: str) -> tuple[int, int] | None:
+    try:
+        found = Path(path).stat()
+    except OSError, ValueError:
+        return None
+    return found.st_dev, found.st_ino
+
+
+def read_under_two_paths(
+    existing: dict[str, Indexed], on_disk: list[str]
+) -> dict[str, list[str]]:
+    scanned = {*on_disk}
+    left: dict[tuple[int, int], list[str]] = {}
+    for path in existing:
+        identity = file_identity(path) if path not in scanned else None
+        if identity is not None:
+            left.setdefault(identity, []).append(path)
+    names = {Path(path).name.casefold() for paths in left.values() for path in paths}
+    twins: dict[str, list[str]] = {}
+    for path in on_disk if left != {} else ():
+        if Path(path).name.casefold() in names:
+            identity = file_identity(path)
+            if identity in left:
+                twins[path] = left[identity]
+    return twins
 
 
 def index_sessions(
@@ -335,11 +364,13 @@ def index_sessions(
     conn.execute("INSERT INTO messages(messages, rank) VALUES('automerge', 0)")
 
     on_disk = scan_session_files(settings, skipped)
-    for path in paths_read_twice(existing, {scanned.path for scanned in on_disk}):
-        forget(conn, existing.pop(path).session_id)
-    claimed_by = {row.session_id: path for path, row in existing.items()}
+    known = Known(
+        existing,
+        {row.session_id: path for path, row in existing.items()},
+        read_under_two_paths(existing, [scanned.path for scanned in on_disk]),
+    )
     for scanned in on_disk:
-        if index_file(conn, scanned, existing, claimed_by, skipped):
+        if index_file(conn, scanned, known, skipped):
             indexed += 1
     gone = save_gone_sessions(
         conn, {scanned.path for scanned in on_disk}, settings.gone

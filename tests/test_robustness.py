@@ -12,6 +12,7 @@ from contextlib import closing, redirect_stderr, redirect_stdout
 from datetime import UTC, datetime
 from io import StringIO
 from pathlib import Path
+from tempfile import TemporaryFile
 from typing import TYPE_CHECKING, override
 from unittest import mock
 
@@ -333,6 +334,13 @@ class HarnessText(HomeCase):
                 claude_entry("<system-reminder>\na\n</system-reminder>\nmy question"),
                 claude_entry("a <system-reminder> tag", role="assistant"),
                 claude_entry("why is <system-reminder>x</system-reminder> here?"),
+                claude_entry(
+                    "what is the <system-reminder> tag?\n"
+                    "<system-reminder>\nsays <system-reminder> itself\n</system-reminder>\n"
+                    "<system-reminder>a</system-reminder><system-reminder>b</system-reminder>\n"
+                    "next <system-reminder>c</system-reminder><system-reminder>d</system-reminder>\n"
+                ),
+                claude_entry(f"many{'\n' * 100_000}lines <system-reminder>"),
                 claude_tool_result("no", is_error=True),
             ],
         )
@@ -343,6 +351,8 @@ class HarnessText(HomeCase):
                 "my question",
                 "a <system-reminder> tag",
                 "why is <system-reminder>x</system-reminder> here?",
+                "what is the <system-reminder> tag?\nnext",
+                f"many{'\n' * 100_000}lines <system-reminder>",
             ],
         )
 
@@ -463,7 +473,136 @@ class NamedConfig(HomeCase):
                 self.assertEqual(load_settings().index, Path("/kept/index.db"))
 
 
+class FoldersReplacedByLinks(HomeCase):
+    first: Path
+    second: Path
+
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        self.first = self.corpus.claude / "first" / "journal.jsonl"
+        self.second = self.corpus.claude / "second" / "journal.jsonl"
+        self.corpus.write(self.first, [claude_entry("walrus")])
+
+    def link_first_to_second(self) -> None:
+        self.first.unlink()
+        self.first.parent.rmdir()
+        self.first.parent.symlink_to(self.second.parent)
+
+    def test_a_deleted_folder_that_becomes_a_link_keeps_its_sessions(self) -> None:
+        for later in ("different", "different, and changed"):
+            self.corpus.write(self.second, [claude_entry(later)])
+            self.recall("walrus")
+            if not self.first.parent.is_symlink():
+                self.link_first_to_second()
+            with self.subTest(later=later):
+                self.assertTrue(self.found("walrus"))
+
+    @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "needs file permissions")
+    def test_a_moved_session_that_cannot_be_read_is_kept(self) -> None:
+        self.recall("walrus")
+        self.corpus.write(self.second, [claude_entry("walrus")])
+        self.link_first_to_second()
+        self.second.chmod(0)
+        out, _, code = self.recall("walrus")
+        self.second.chmod(0o600)
+        self.assertEqual(code, exits.DEGRADED_INDEX)
+        self.assertIn("**walrus**", out)
+        out, _, _ = self.recall("walrus")
+        self.assertIn("(index: 1 session, 1 message)", out)
+
+
+class SavedText(HomeCase):
+    def saved(self) -> list[Path]:
+        return sorted(self.settings.gone.glob("*.md"))
+
+    def deleted(self, name: str, *said: str) -> Path:
+        path = self.corpus.claude_session(name, [claude_entry(text) for text in said])
+        self.recall("x")
+        path.unlink()
+        self.recall("x")
+        return path
+
+    def test_a_session_that_came_back_and_grew_is_saved_whole(self) -> None:
+        self.deleted(f"{UUID}1", "walrus")
+        os.utime(self.saved()[0], (1, 1))
+        path = self.deleted(f"{UUID}1", "walrus", "giraffe")
+        [saved] = self.saved()
+        self.assertEqual(saved.read_text().count("walrus"), 1)
+        self.assertIn("giraffe", saved.read_text())
+        self.assertIn(str(saved), self.read(path)[1])
+
+    def test_a_session_that_came_back_different_leaves_the_first_text(self) -> None:
+        self.deleted(f"{UUID}1", "walrus")
+        os.utime(self.saved()[0], (1, 1))
+        self.deleted(f"{UUID}1", "giraffe")
+        [saved] = self.saved()
+        self.assertIn("walrus", saved.read_text())
+        self.assertIn("giraffe", saved.read_text())
+
+    def test_ids_that_look_alike_in_a_file_name_are_saved_apart(self) -> None:
+        for name in ("run 1", "run-1", "Run-1"):
+            path = self.deleted(name, f"said in {name}.")
+            with self.subTest(name=name):
+                named = self.read(path)[1].partition("saved in ")[2].strip().rstrip(".")
+                self.assertIn(f"said in {name}.", Path(named).read_text())
+        self.assertEqual(len(self.saved()), 3)
+
+    def test_a_text_saved_under_another_date_is_found(self) -> None:
+        path = self.deleted(f"{UUID}1", "walrus")
+        [saved] = self.saved()
+        other = saved.rename(
+            saved.with_name(f"1999-01-01_{saved.name.partition('_')[2]}")
+        )
+        self.assertIn(str(other), self.read(path)[1])
+
+
 class SearchesWrittenWrong(HomeCase):
+    def test_symbols_beside_a_group_do_not_empty_the_search(self) -> None:
+        said = "retry with backoff & jitter: if (x == (y)) return; now git push"
+        self.corpus.claude_session(f"{UUID}1", [claude_entry(said)])
+        for query in (
+            "retry (backoff OR delay) & jitter",
+            "retry (backoff) - jitter",
+            "if (x == (y)) return",
+            "retry AND & AND jitter",
+            "& OR retry",
+            '"" (retry)',
+            "retry NOT(timeout)",
+            "nothing OR(retry)",
+            "(retry OR delay)(jitter OR noise)",
+            "(retry OR backoff).",
+            "(retry)jitter",
+            '"git pu"*',
+        ):
+            with self.subTest(query=query):
+                self.assertTrue(self.found(query))
+        for query in ("(retry OR delay)(noise)", "retry NOT(jitter)"):
+            with self.subTest(query=query):
+                self.assertFalse(self.found(query))
+        for query in ("==", "& NOT retry", "retry AND", "AND retry", 'say "retry'):
+            with self.subTest(query=query):
+                self.assertEqual(self.recall(query)[2], exits.USAGE)
+
+    def test_numbers_too_large_for_the_index_are_accepted(self) -> None:
+        self.corpus.claude_session(f"{UUID}1", [claude_entry("retry")])
+        for argv in (("--limit", "9" * 30), ("--days", "9" * 30)):
+            with self.subTest(argv=argv):
+                self.assertTrue(self.found("retry", *argv))
+                self.assertTrue(self.found(*argv))
+
+    def test_a_reader_that_stops_early_is_not_a_crash(self) -> None:
+        def cut_off() -> int:
+            raise BrokenPipeError
+
+        with (
+            TemporaryFile("w") as out,
+            redirect_stdout(out),
+            self.assertRaises(SystemExit) as left,
+        ):
+            exits.leave_with(cut_off)
+        self.assertEqual(left.exception.code, 0)
+
     def test_a_parenthesis_without_its_pair_is_refused(self) -> None:
         for query in ("retry AND (timeout OR backoff", "(retry OR x) :)", ")", "("):
             with self.subTest(query=query):
@@ -510,24 +649,43 @@ class Upgraded(HomeCase):
     def older_parser(self) -> None:
         with closing(sqlite3.connect(self.db)) as conn:
             conn.execute("UPDATE sessions SET parser_version = 3")
-            conn.execute("UPDATE messages SET text = 'as an older parser read it'")
+            conn.execute(
+                "UPDATE messages SET text = 'as an older parser read it' "
+                "WHERE rowid IN (SELECT MIN(rowid) FROM messages GROUP BY session_id)"
+            )
             conn.commit()
 
     def test_a_session_that_moved_before_the_upgrade_is_one_session(self) -> None:
         name = f"rollout-2026-01-01T00-00-00-{UUID}6.jsonl"
-        turns = [codex_meta(f"{UUID}6"), codex_entry("the zebrafish")]
+        turns = [
+            codex_meta(f"{UUID}6"),
+            codex_entry("a start"),
+            codex_entry("the zebrafish"),
+        ]
         path = self.corpus.write(self.corpus.codex / name, turns)
         self.recall("zebrafish")
         self.older_parser()
         path.unlink()
         self.corpus.write(self.corpus.codex_archived / name, turns)
         out, _, _ = self.recall("zebrafish")
-        self.assertIn("(index: 1 session, 1 message)", out)
+        self.assertIn("(index: 1 session, 2 messages)", out)
         self.assertNotIn("@", out)
         self.assertFalse(self.settings.gone.exists())
 
+    def test_a_shorter_copy_does_not_replace_a_deleted_session(self) -> None:
+        said = [claude_entry(text) for text in ("ok", "second", "the giraffe", "ok")]
+        path = self.corpus.claude_session(f"{UUID}1", said)
+        self.recall("giraffe")
+        self.older_parser()
+        path.unlink()
+        self.corpus.write(path.parent.with_name("other") / path.name, said[:1])
+        out, _, code = self.recall("giraffe")
+        self.assertEqual(code, 0)
+        self.assertIn(f"ID: {UUID}1\n", out)
+
     def test_a_session_already_listed_twice_becomes_one(self) -> None:
-        path = self.corpus.claude_session(f"{UUID}1", [claude_entry("zebrafish")])
+        said = [claude_entry("a start"), claude_entry("zebrafish")]
+        path = self.corpus.claude_session(f"{UUID}1", said)
         self.recall("zebrafish")
         project = path.parent
         project.rename(project.with_name("renamed"))
@@ -538,9 +696,14 @@ class Upgraded(HomeCase):
                 "replace(file_path, '/proj/', '/renamed/'), project, slug, timestamp, "
                 "mtime, byte_offset, tail_hash, parser_version, last_active FROM sessions"
             )
+            conn.execute(
+                "INSERT INTO messages (session_id, role, text, spaced) "
+                "SELECT session_id || '@12345678', role, text, spaced FROM messages"
+            )
             conn.commit()
+        self.older_parser()
         out, _, _ = self.recall("zebrafish")
-        self.assertIn("(index: 1 session, 1 message)", out)
+        self.assertIn("(index: 1 session, 2 messages)", out)
         self.assertIn(f"ID: {UUID}1\n", out)
         self.assertIn("/renamed/", out)
 

@@ -395,6 +395,53 @@ class CopiesOfOtherMachines(MachineCase):
         out, _, _ = self.recall("zebrafish", "--host", "server")
         self.assertEqual(out.count("[claude on tablet]"), 2)
 
+    def test_a_copy_ranked_below_the_cut_on_its_own_machine_is_left_out(self) -> None:
+        server = self.machine("server", "alpha beta of the server alone")
+        said = [f"alpha beta {'alpha ' * number}" for number in range(8)]
+        self.copy_held_by(server, "alias", *said)
+        for number, text in enumerate(said):
+            self.corpus.write(
+                self.corpus.claude / "p" / f"alias-{number}.jsonl",
+                [claude_entry(text)],
+            )
+        for number in range(30):
+            self.corpus.write(
+                self.corpus.claude / "p" / f"filler-{number}.jsonl",
+                [claude_entry("alpha")],
+            )
+        out, _, _ = self.recall("alpha beta", "--host", "server", "--limit", "1")
+        self.assertNotIn("[claude on alias]", out)
+        self.assertIn("of the server alone", out)
+
+    def test_one_copy_kept_in_two_folders_is_shown_once(self) -> None:
+        for name in ("tablet", "tablet-old"):
+            self.said_on(self.settings.copies / name, "tablet", "zebrafish")
+        self.machine("server", "zebrafish of the server")
+        out, _, _ = self.recall("zebrafish", "--host", "server")
+        self.assertEqual(out.count("[claude on tablet"), 1)
+
+    def test_a_second_answer_that_fails_is_named(self) -> None:
+        server = self.machine("server", "zebrafish of the server alone")
+        said = ["zebrafish zebrafish"] * 4
+        self.copy_held_by(server, "alias", *said)
+        for number, text in enumerate(said):
+            self.corpus.write(
+                self.corpus.claude / "p" / f"alias-{number}.jsonl",
+                [claude_entry(text)],
+            )
+        program = server / ".local" / "bin" / "recall"
+        once = server / "asked"
+        program.write_text(
+            program.read_text().replace(
+                "#!/bin/sh\n",
+                f"#!/bin/sh\n[ -e {shlex.quote(str(once))} ] && exit 3\ntouch {shlex.quote(str(once))}\n",
+            )
+        )
+        out, err, code = self.recall("zebrafish", "--host", "server", "--limit", "1")
+        self.assertEqual(code, exits.DEGRADED_INDEX)
+        self.assertIn("could not get every result", err)
+        self.assertIn("No other sessions found on", out)
+
     def test_a_live_search_replaces_what_was_copied_from_that_machine(self) -> None:
         self.machine("laptop", "a distinctive turn from the machine itself")
         out, _, _ = self.recall("distinctive", "--host", "laptop")

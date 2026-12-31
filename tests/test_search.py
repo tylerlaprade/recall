@@ -15,7 +15,7 @@ from support import Corpus, claude_entry, connect, index, run_cli, settings_for
 
 from recall.cli import positive_int, search_index
 from recall.index import IndexRun
-from recall.query import fts_query
+from recall.query import QueryError, fts_query
 from recall.schema import create_schema, migrate_message_columns
 from recall.search import (
     Result,
@@ -82,8 +82,9 @@ class SanitizeQuery(unittest.TestCase):
             '"pre-commit" "left alone"',
         )
 
-    def test_an_unbalanced_quote_is_closed_rather_than_left_dangling(self) -> None:
-        self.assertEqual(fts_query('foo "bar'), 'foo "bar"')
+    def test_a_quote_without_its_pair_is_refused(self) -> None:
+        with self.assertRaisesRegex(QueryError, "double quote has no closing"):
+            _ = fts_query('foo "bar')
 
     def test_parentheses_group(self) -> None:
         self.assertEqual(
@@ -100,8 +101,8 @@ class SanitizeQuery(unittest.TestCase):
         self.assertEqual(fts_query("main()"), '"main()"')
         self.assertEqual(fts_query("(main() OR run(x))"), '("main()" OR "run(x)")')
 
-    def test_a_parenthesis_inside_a_word_is_part_of_it(self) -> None:
-        self.assertEqual(fts_query(":( retry"), '":(" retry')
+    def test_a_parenthesis_that_a_word_opened_needs_no_pair(self) -> None:
+        self.assertEqual(fts_query(":( retry"), "retry")
 
     def test_empty_parentheses_are_dropped(self) -> None:
         self.assertEqual(fts_query("retry ()"), "retry")
