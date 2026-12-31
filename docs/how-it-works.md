@@ -8,10 +8,10 @@ read it.
 | Agent       | Where                                                             |
 | ----------- | ----------------------------------------------------------------- |
 | Claude Code | `~/.claude/projects/**/*.jsonl`                                   |
-| Codex       | `~/.codex/sessions/**/*.jsonl`, and `.jsonl.zst` once compressed  |
+| Codex       | `~/.codex/sessions/**/*.jsonl` and `~/.codex/archived_sessions/**/*.jsonl`, and `.jsonl.zst` once compressed |
 | Grok        | `~/.grok/sessions/**/chat_history.jsonl`                          |
 | Antigravity | `~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl` |
-| Muse Code   | `~/.local/share/muse/sessions/YYYY/MM/DD/*/session.jsonl`         |
+| Muse Code   | `~/.local/share/muse/sessions/YYYY/MM/DD/*/session.jsonl`, and `subagent/*/session.jsonl` beside it |
 | OpenCode    | `~/.local/share/opencode/opencode.db`                             |
 
 It indexes what you said and what the agent answered. Each tool call gets a row of its own:
@@ -35,12 +35,16 @@ it when a parser starts to keep or drop something, and every session is read aga
 ## Several agents at once
 
 One run at a time updates the index, behind a lock beside it. A run that waits 20 seconds
-for the lock says so and searches the index as it is.
+for the lock says so, searches the index as it is and exits 4.
 
 ## Ranking
 
 Results are ranked with BM25 on stemmed words, so "discussing" finds "discuss". A session
-from today gets up to 20% more weight, and that bonus halves every 30 days.
+whose last message is from today gets up to 20% more weight, and that bonus halves every 30
+days. `--days` and the date beside each result go by the last message too.
+
+Chinese, Japanese and Korean text often has no spaces between words, so recall also indexes
+it one character at a time and searches for the characters side by side.
 
 ## When something is missing
 
@@ -50,7 +54,7 @@ A search that couldn't read everything never looks like a search that found noth
 | --------- | -------------------------------------------------------------------- |
 | 0         | Results found                                                        |
 | 1         | Nothing matched                                                      |
-| 2         | The command was wrong                                                |
+| 2         | The command or the search was written wrong                          |
 | 3         | The index couldn't be read                                           |
 | 4         | Some sessions, or another computer, couldn't be read; stderr names them |
 | 5         | `recall-read` only: the transcript was deleted                       |

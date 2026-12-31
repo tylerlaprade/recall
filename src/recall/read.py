@@ -2,42 +2,32 @@ from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
 import sys
+from contextlib import closing
 from typing import TYPE_CHECKING
 
 from recall import exits
-from recall.messages import Message, turn_message
 from recall.notes import notes_on
 from recall.settings import load_settings
-from recall.sources.antigravity import antigravity_message
-from recall.sources.claude import claude_turn
-from recall.sources.codex import CODEX_SKIP_MARKERS, codex_turn
-from recall.sources.grok import GROK_SKIP_MARKERS, grok_turn
-from recall.sources.muse import muse_message
 from recall.sources.opencode import opencode_messages
-from recall.sources.registry import TOOL_ROW_READERS
+from recall.sources.registry import MESSAGE_READERS, TOOL_ROW_READERS
 from recall.transcripts import (
     OPENCODE_PATH_SEP,
+    UNREADABLE,
     open_transcript,
     split_opencode_path,
     transcript_exists,
 )
-from recall.values import JSONObject, JSONValue, parse_json, session_path
+from recall.values import JSONObject, fetch_one, parse_json, printable, session_path
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Sequence
+    from collections.abc import Iterator, Sequence
 
+    from recall.messages import Message
     from recall.settings import Settings
 
 MAX_PRETTY_CHARS = 500
-
-SKIP_MARKERS: dict[str, tuple[str, ...]] = {
-    "claude": (),
-    "codex": CODEX_SKIP_MARKERS,
-    "grok": GROK_SKIP_MARKERS,
-    "antigravity": (),
-    "muse": (),
-}
 
 
 def iter_json_objects(path: str) -> Iterator[JSONObject]:
@@ -48,32 +38,10 @@ def iter_json_objects(path: str) -> Iterator[JSONObject]:
                 continue
             try:
                 entry = parse_json(stripped)
-            except json.JSONDecodeError:
+            except ValueError:
                 continue
             if isinstance(entry, dict):
                 yield entry
-
-
-def codex_entry_turn(entry: JSONObject) -> tuple[JSONValue, JSONValue] | None:
-    if entry.get("type", "") in ("session_meta", "event_msg", "turn_context"):
-        return None
-    return codex_turn(entry)
-
-
-TURN_READERS: dict[str, Callable[[JSONObject], tuple[JSONValue, JSONValue] | None]] = {
-    "claude": claude_turn,
-    "codex": codex_entry_turn,
-    "grok": grok_turn,
-}
-
-
-def entry_message(fmt: str, entry: JSONObject) -> Message | None:
-    if fmt == "antigravity":
-        return antigravity_message(entry)
-    if fmt == "muse":
-        return muse_message(entry)
-    turn = TURN_READERS[fmt](entry)
-    return turn_message(*turn, SKIP_MARKERS[fmt]) if turn is not None else None
 
 
 def iter_messages(path: str, *, tools: bool = False) -> Iterator[Message]:
@@ -86,7 +54,7 @@ def iter_messages(path: str, *, tools: bool = False) -> Iterator[Message]:
     for entry in iter_json_objects(path):
         if entry.get("record_type") == "state":
             continue
-        message = entry_message(fmt, entry)
+        message = MESSAGE_READERS[fmt](entry)
         if message is not None:
             yield message
         if tools:
@@ -163,25 +131,51 @@ def parse_arguments(argv: Sequence[str] | None) -> Arguments:
     return parser.parse_args(argv, namespace=Arguments())
 
 
-def read(argv: Sequence[str] | None, settings: Settings) -> int:
-    args = parse_arguments(argv)
-    if not transcript_exists(args.path):
-        print(
-            f"Transcript gone: {args.path} no longer exists. What recall indexed of it is saved in {settings.gone}.",
-            file=sys.stderr,
-        )
-        return exits.TRANSCRIPT_GONE
+def was_indexed(path: str, settings: Settings) -> bool:
+    if not settings.index.exists():
+        return False
+    with closing(sqlite3.connect(str(settings.index))) as conn:
+        found = fetch_one(conn, "SELECT 1 FROM sessions WHERE file_path = ?", (path,))
+    return found is not None
 
-    for note in notes_on(settings.notes, args.path):
-        print(note, file=sys.stderr)
 
-    messages = iter_messages(args.path, tools=args.tools)
-    if args.pretty:
+def report_missing(path: str, settings: Settings) -> int:
+    try:
+        indexed = was_indexed(path, settings)
+    except sqlite3.Error as error:
+        print(f"Cannot use the index at {settings.index}: {error}", file=sys.stderr)
+        return exits.BROKEN_INDEX
+    if not indexed:
+        print(f"recall-read: there is no transcript at {path}", file=sys.stderr)
+        return exits.USAGE
+    print(
+        f"Transcript gone: {path} no longer exists. What recall indexed of it is saved in {settings.gone}.",
+        file=sys.stderr,
+    )
+    return exits.TRANSCRIPT_GONE
+
+
+def print_messages(path: str, *, pretty: bool, tools: bool) -> None:
+    messages = iter_messages(path, tools=tools)
+    if pretty:
         for role, text in messages:
-            print(f"--- {role} ---\n{text[:MAX_PRETTY_CHARS]}\n")
+            print(f"--- {role} ---\n{printable(text[:MAX_PRETTY_CHARS])}\n")
     else:
         rows = [{"role": role, "text": text} for role, text in messages]
         print(json.dumps(rows, indent=2))
+
+
+def read(argv: Sequence[str] | None, settings: Settings) -> int:
+    args = parse_arguments(argv)
+    if not transcript_exists(args.path):
+        return report_missing(args.path, settings)
+    for note in notes_on(settings.notes, args.path):
+        print(note, file=sys.stderr)
+    try:
+        print_messages(args.path, pretty=args.pretty, tools=args.tools)
+    except UNREADABLE as error:
+        print(f"recall-read: cannot read {args.path}: {error}", file=sys.stderr)
+        return exits.DEGRADED_INDEX
     return 0
 
 

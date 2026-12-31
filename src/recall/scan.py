@@ -1,15 +1,24 @@
 from __future__ import annotations
 
+import os
 import sqlite3
+from fnmatch import fnmatchcase
 from pathlib import Path, PurePath
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 from recall.settings import SessionRoots, Settings, roots_under
 from recall.sources.registry import APPEND_ONLY_SOURCES
-from recall.transcripts import COMPRESSED, OPENCODE_PATH_SEP, Skip
+from recall.transcripts import COMPRESSED, Skip, opencode_path
 from recall.values import SqlValue, fetch_all, sql_int, sql_text
 
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Iterator
+
 ANTIGRAVITY_TRANSCRIPT = PurePath("*", ".system_generated", "logs", "transcript.jsonl")
+MUSE_TRANSCRIPT = PurePath("*", "*", "*", "*", "session.jsonl")
+MUSE_SUBAGENT_TRANSCRIPT = PurePath(
+    "*", "*", "*", "*", "subagent", "*", "session.jsonl"
+)
 
 
 def resumable(scanned: ScannedFile) -> bool:
@@ -40,7 +49,7 @@ def scan_opencode_sessions(database: Path, skipped: list[Skip]) -> list[ScannedF
             conn.close()
         return [
             ScannedFile(
-                f"{database}{OPENCODE_PATH_SEP}{sql_text(session_id)}",
+                opencode_path(database, sql_text(session_id)),
                 "opencode",
                 opencode_mtime(time_updated, time_created),
             )
@@ -51,18 +60,86 @@ def scan_opencode_sessions(database: Path, skipped: list[Skip]) -> list[ScannedF
         return []
 
 
-def spelled_out(names: tuple[str, ...], pattern: PurePath) -> bool:
-    if "**" in pattern.parts:
-        split = pattern.parts.index("**")
-        head, tail = pattern.parts[:split], pattern.parts[split + 1 :]
-        recursed = len(names) - len(head) - len(tail)
-        aligned = (*head, *("**",) * recursed, *tail)
-    else:
-        aligned = pattern.parts
-    return all(
-        name == part or not name.startswith(".")
-        for name, part in zip(names, aligned, strict=True)
-    )
+def is_folder(entry: os.DirEntry[str]) -> bool:
+    try:
+        return entry.is_dir()
+    except OSError:
+        return False
+
+
+def name_matches(name: str, part: str) -> bool:
+    if name.startswith(".") and not part.startswith("."):
+        return False
+    return fnmatchcase(name, part)
+
+
+def real_path(entry: os.DirEntry[str]) -> str:
+    try:
+        return os.path.realpath(entry.path, strict=True)
+    except OSError:
+        return entry.path
+
+
+class Folder(NamedTuple):
+    path: str
+    real: str
+    links: frozenset[str]
+
+    def inside(self, entry: os.DirEntry[str]) -> Folder | None:
+        if not entry.is_symlink():
+            return Folder(entry.path, f"{self.real}{os.sep}{entry.name}", self.links)
+        real = real_path(entry)
+        loops = real in self.links or PurePath(self.real).is_relative_to(real)
+        return None if loops else Folder(entry.path, real, self.links | {real})
+
+
+class Match(NamedTuple):
+    path: str
+    real: str
+    linked: bool
+
+
+def match_in(folder: Folder, entry: os.DirEntry[str]) -> Match:
+    if entry.is_symlink():
+        return Match(entry.path, real_path(entry), linked=True)
+    real = f"{folder.real}{os.sep}{entry.name}"
+    return Match(entry.path, real, linked=folder.links != frozenset())
+
+
+def files_matching(
+    folder: Folder, parts: tuple[str, ...], skipped: list[Skip]
+) -> Iterator[Match]:
+    try:
+        with os.scandir(folder.path) as scanned:
+            entries = list(scanned)
+    except FileNotFoundError:
+        return
+    except OSError as error:
+        skipped.append((folder.path, str(error)))
+        return
+    anywhere = parts[0] == "**"
+    wanted, *rest = parts[1:] if anywhere else parts
+    for entry in entries:
+        matches = name_matches(entry.name, wanted)
+        if matches and rest == []:
+            yield match_in(folder, entry)
+            continue
+        enters = matches or (anywhere and name_matches(entry.name, "*"))
+        below = folder.inside(entry) if enters and is_folder(entry) else None
+        if below is not None:
+            yield from files_matching(
+                below, parts if anywhere else tuple(rest), skipped
+            )
+
+
+def found_once(matches: Iterable[Match]) -> list[str]:
+    links_first = sorted(matches, key=lambda match: not match.linked)
+    return [*{match.real: match.path for match in links_first}.values()]
+
+
+def files_under(root: Path, pattern: PurePath, skipped: list[Skip]) -> list[str]:
+    top = Folder(str(root), os.path.realpath(root), frozenset())
+    return found_once(files_matching(top, pattern.parts, skipped))
 
 
 def copied_roots(copies: Path) -> list[SessionRoots]:
@@ -72,20 +149,24 @@ def copied_roots(copies: Path) -> list[SessionRoots]:
 
 def scan_session_files(settings: Settings, skipped: list[Skip]) -> list[ScannedFile]:
     found: list[ScannedFile] = []
+    refused: list[Skip] = []
     for roots in (settings.roots, *copied_roots(settings.copies)):
         patterns = (
             (roots.claude, PurePath("**", "*.jsonl"), "claude"),
             (roots.codex, PurePath("**", "*.jsonl"), "codex"),
             (roots.codex, PurePath("**", f"*.jsonl{COMPRESSED}"), "codex"),
+            (roots.codex_archived, PurePath("**", "*.jsonl"), "codex"),
+            (roots.codex_archived, PurePath("**", f"*.jsonl{COMPRESSED}"), "codex"),
             (roots.grok, PurePath("**", "chat_history.jsonl"), "grok"),
             (roots.antigravity, ANTIGRAVITY_TRANSCRIPT, "antigravity"),
-            (roots.muse, PurePath("*", "*", "*", "*", "session.jsonl"), "muse"),
+            (roots.muse, MUSE_TRANSCRIPT, "muse"),
+            (roots.muse, MUSE_SUBAGENT_TRANSCRIPT, "muse"),
         )
         found += [
-            ScannedFile(str(fpath), source, None)
+            ScannedFile(path, source, None)
             for directory, pattern, source in patterns
-            for fpath in directory.glob(str(pattern), recurse_symlinks=True)
-            if spelled_out(fpath.parts[len(directory.parts) :], pattern)
+            for path in files_under(directory, pattern, refused)
         ]
         found += scan_opencode_sessions(roots.opencode_db, skipped)
+    skipped += dict.fromkeys(refused)
     return found

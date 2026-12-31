@@ -1,20 +1,33 @@
 from __future__ import annotations
 
+import json
 import math
-import re
 import sqlite3
-import sys
 import time
+from contextlib import closing
 from enum import StrEnum
 from typing import TYPE_CHECKING, NamedTuple
 
 from recall.messages import TOOL_ROLE
-from recall.values import SqlValue, fetch_all, fetch_one, sql_float, sql_int, sql_text
+from recall.query import fts_query, rejoined
+from recall.values import (
+    Row,
+    SqlValue,
+    fetch_all,
+    fetch_one,
+    sql_float,
+    sql_int,
+    sql_text,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-FTS_OPERATORS = {"AND", "OR", "NOT"}
+FTS_ERROR = "fts5: "
+
+
+class QueryError(Exception):
+    pass
 
 
 SECONDS_PER_DAY = 86400
@@ -35,6 +48,7 @@ class Scope(NamedTuple):
     source: str | None = None
     limit: int = 10
     tools: ToolRows = ToolRows.INCLUDE
+    without: tuple[str, ...] = ()
 
 
 class Result(NamedTuple):
@@ -56,6 +70,7 @@ def scope_params(scope: Scope) -> dict[str, SqlValue]:
     )
     return {
         "project": scope.project if scope.project != "" else None,
+        "without": json.dumps(scope.without) if scope.without != () else None,
         "cutoff": cutoff,
         "source": scope.source if scope.source != "" else None,
     }
@@ -72,12 +87,15 @@ def role_params(tools: ToolRows) -> dict[str, SqlValue]:
 
 
 LIST_SQL = """
-    SELECT session_id, source, file_path, project, slug, timestamp
+    SELECT session_id, source, file_path, project, slug, last_active
     FROM sessions
-    WHERE (:project IS NULL OR project LIKE :project || '%')
-        AND (:cutoff IS NULL OR timestamp >= :cutoff)
+    WHERE (:project IS NULL OR inside(project, :project))
+        AND (:cutoff IS NULL OR last_active >= :cutoff)
         AND (:source IS NULL OR source = :source)
-    ORDER BY timestamp DESC
+        AND (:without IS NULL OR NOT EXISTS (
+            SELECT 1 FROM json_each(:without) WHERE inside(file_path, value)
+        ))
+    ORDER BY last_active DESC
     LIMIT :limit
 """
 
@@ -102,9 +120,12 @@ FILTERED_RANKED_SQL = """
         AND (:skip_role IS NULL OR role != :skip_role)
         AND session_id IN (
             SELECT session_id FROM sessions
-            WHERE (:project IS NULL OR project LIKE :project || '%')
-                AND (:cutoff IS NULL OR timestamp >= :cutoff)
+            WHERE (:project IS NULL OR inside(project, :project))
+                AND (:cutoff IS NULL OR last_active >= :cutoff)
                 AND (:source IS NULL OR source = :source)
+                AND (:without IS NULL OR NOT EXISTS (
+                    SELECT 1 FROM json_each(:without) WHERE inside(file_path, value)
+                ))
         )
     GROUP BY session_id
     ORDER BY best_rank
@@ -113,12 +134,38 @@ FILTERED_RANKED_SQL = """
 
 
 EXCERPT_SQL = """
-    SELECT role, snippet(messages, 2, '**', '**', '...', 20) FROM messages
+    SELECT role, snippet(messages, -1, '**', '**', '...', 20) FROM messages
     WHERE messages MATCH :query AND session_id = :session_id
         AND (:only_role IS NULL OR role = :only_role)
         AND (:skip_role IS NULL OR role != :skip_role)
     LIMIT 1
 """
+
+
+def inside(path: str | None, folder: str) -> bool:
+    return path is not None and (
+        path == folder or path.startswith((f"{folder}/", f"{folder}\\"))
+    )
+
+
+def fetch_scoped(
+    conn: sqlite3.Connection, sql: str, params: Mapping[str, SqlValue]
+) -> list[Row]:
+    conn.create_function("inside", 2, inside, deterministic=True)
+    return fetch_all(conn, sql, params)
+
+
+def check_query(query: str) -> None:
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.execute("CREATE VIRTUAL TABLE messages USING fts5(text)")
+        try:
+            _ = fetch_all(
+                conn,
+                "SELECT 1 FROM messages WHERE messages MATCH ?",
+                (fts_query(query),),
+            )
+        except sqlite3.OperationalError as error:
+            raise QueryError(str(error).removeprefix(FTS_ERROR)) from error
 
 
 def list_sessions(conn: sqlite3.Connection, scope: Scope) -> list[Result]:
@@ -134,28 +181,10 @@ def list_sessions(conn: sqlite3.Connection, scope: Scope) -> list[Result]:
             "",
             0.0,
         )
-        for session_id, source, file_path, project, slug, timestamp in fetch_all(
+        for session_id, source, file_path, project, slug, timestamp in fetch_scoped(
             conn, LIST_SQL, params
         )
     ]
-
-
-def sanitize_fts_query(query: str) -> str:
-    parts: list[str] = []
-    quoted = False
-    for segment in query.split('"'):
-        if quoted:
-            parts.append(f'"{segment}"')
-        else:
-            parts.append(" ".join(quote_term(term) for term in segment.split()))
-        quoted = not quoted
-    return " ".join(part for part in parts if part != "")
-
-
-def quote_term(term: str) -> str:
-    if term in FTS_OPERATORS or re.fullmatch(r"\w+\*?", term) is not None:
-        return term
-    return '"{}"'.format(term.replace('"', ""))
 
 
 RECENCY_HALF_LIFE_DAYS = 30
@@ -174,19 +203,13 @@ def blended_rank(rank: float, timestamp: int, now_ms: float) -> float:
 
 
 def search(conn: sqlite3.Connection, query: str, scope: Scope) -> list[Result]:
-    query = sanitize_fts_query(query)
+    query = fts_query(query)
     filters = scope_params(scope)
     filtered = any(value is not None for value in filters.values())
     roles = role_params(scope.tools)
     params = {**filters, **roles, "query": query, "limit": scope.limit * 3}
 
-    try:
-        ranked = fetch_all(
-            conn, FILTERED_RANKED_SQL if filtered else RANKED_SQL, params
-        )
-    except sqlite3.OperationalError as e:
-        print(f"Search error: {e}", file=sys.stderr)
-        return []
+    ranked = fetch_scoped(conn, FILTERED_RANKED_SQL if filtered else RANKED_SQL, params)
 
     results: list[Result] = []
     now_ms = time.time() * 1000
@@ -194,7 +217,7 @@ def search(conn: sqlite3.Connection, query: str, scope: Scope) -> list[Result]:
         session_id = sql_text(session_id_value)
         meta = fetch_one(
             conn,
-            "SELECT source, file_path, project, slug, timestamp FROM sessions WHERE session_id = ?",
+            "SELECT source, file_path, project, slug, last_active FROM sessions WHERE session_id = ?",
             (session_id,),
         )
         if meta is None:
@@ -229,5 +252,5 @@ def excerpt_for(
     )
     if row is None:
         return ""
-    role, snippet = sql_text(row[0]), sql_text(row[1])
+    role, snippet = sql_text(row[0]), rejoined(sql_text(row[1]))
     return f"[{TOOL_ROLE}] {snippet}" if role == TOOL_ROLE else snippet

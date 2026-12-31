@@ -7,10 +7,10 @@ from recall import exits
 from recall.hosts import HostError, objects, parse_object
 from recall.notes import notes_on
 from recall.search import Result
-from recall.values import first_text, format_timestamp, session_path
+from recall.values import counted, first_text, format_timestamp, printable, session_path
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Collection, Mapping
     from pathlib import Path
 
 MAX_EXCERPT_CHARS = 200
@@ -24,6 +24,7 @@ class Shown(NamedTuple):
 
 class Listing(NamedTuple):
     host: str
+    index_id: str
     verb: str
     total_sessions: int
     total_messages: int
@@ -32,11 +33,14 @@ class Listing(NamedTuple):
     exit_code: int
 
 
-def without_copies_of(listing: Listing, host: str | None) -> Listing:
+def without_copies(
+    listing: Listing, answered: Collection[str], shown: Collection[str]
+) -> Listing:
     kept = [
-        shown
-        for shown in listing.shown
-        if shown.copied_from is None or (host is not None and shown.copied_from != host)
+        each
+        for each in listing.shown
+        if each.copied_from is None
+        or (each.copied_from not in answered and each.result.session_id not in shown)
     ]
     return listing._replace(shown=kept)
 
@@ -51,7 +55,7 @@ def print_listing(
         print(f"{listing.nothing_found}{where}.")
         return
     print(
-        f"{listing.verb} {len(listing.shown)} sessions{where} (index: {listing.total_sessions} sessions, {listing.total_messages} messages):\n"
+        f"{listing.verb} {counted(len(listing.shown), 'session')}{where} (index: {counted(listing.total_sessions, 'session')}, {counted(listing.total_messages, 'message')}):\n"
     )
 
     for i, (result, transcript_gone, copied_from) in enumerate(listing.shown, 1):
@@ -62,7 +66,7 @@ def print_listing(
             session_path(result.project).name if result.project != "" else "unknown"
         )
         print(
-            f"[{i}] {date} | {first_text(result.slug, result.session_id[:12])} | {proj_name} {src_tag}"
+            f"[{i}] {date} | {printable(first_text(result.slug, result.session_id[:12]))} | {proj_name} {src_tag}"
         )
         if result.project != "":
             print(f"    {result.project}")
@@ -73,7 +77,7 @@ def print_listing(
         for note in notes_on(notes, result.session_id, result.file_path):
             print(f"    {note}")
         if result.excerpt != "":
-            excerpt_clean = result.excerpt.replace("\n", " ").strip()
+            excerpt_clean = printable(result.excerpt).replace("\n", " ").strip()
             if len(excerpt_clean) > MAX_EXCERPT_CHARS:
                 excerpt_clean = excerpt_clean[:MAX_EXCERPT_CHARS] + "..."
             print(f"    > {excerpt_clean}")
@@ -122,6 +126,7 @@ def listing_from_json(text: str, host: str) -> Listing:
     fields = parse_object(text, f"recall's answer from {host}")
     return Listing(
         answered(fields, "host", str, host),
+        answered(fields, "index_id", str, host),
         answered(fields, "verb", str, host),
         answered(fields, "total_sessions", int, host),
         answered(fields, "total_messages", int, host),

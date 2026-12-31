@@ -13,6 +13,7 @@ type Table = dict[str, object]
 
 CLAUDE_PROJECTS = PurePath(".claude", "projects")
 CODEX_SESSIONS = PurePath(".codex", "sessions")
+CODEX_ARCHIVED = PurePath(".codex", "archived_sessions")
 GROK_SESSIONS = PurePath(".grok", "sessions")
 ANTIGRAVITY_BRAIN = PurePath(".gemini", "antigravity-cli", "brain")
 DATA_HOME = PurePath(".local", "share")
@@ -39,6 +40,7 @@ class SettingsError(Exception):
 class SessionRoots(NamedTuple):
     claude: Path
     codex: Path
+    codex_archived: Path
     grok: Path
     antigravity: Path
     muse: Path
@@ -67,6 +69,7 @@ def roots_under(home: Path) -> SessionRoots:
     return SessionRoots(
         claude=home / CLAUDE_PROJECTS,
         codex=home / CODEX_SESSIONS,
+        codex_archived=home / CODEX_ARCHIVED,
         grok=home / GROK_SESSIONS,
         antigravity=home / ANTIGRAVITY_BRAIN,
         muse=home / DATA_HOME / MUSE_SESSIONS,
@@ -86,6 +89,7 @@ def own_roots(home: Path, environ: Mapping[str, str]) -> SessionRoots:
     return roots_under(home)._replace(
         claude=claude / CLAUDE_PROJECTS.name,
         codex=codex / CODEX_SESSIONS.name,
+        codex_archived=codex / CODEX_ARCHIVED.name,
         muse=data / MUSE_SESSIONS,
         opencode_db=data / OPENCODE_DB,
     )
@@ -171,9 +175,12 @@ def settings_from(config: Path, home: Path, environ: Mapping[str, str]) -> Setti
 def load_settings() -> Settings:
     home = Path.home()
     config_home = folder_from(os.environ, "XDG_CONFIG_HOME", home / ".config")
-    config = folder_from(
-        os.environ, "RECALL_CONFIG", config_home / "recall" / "config.toml"
-    )
+    named = os.environ.get("RECALL_CONFIG", "")
+    if named != "" and not Path(named).is_absolute():
+        raise SystemExit(f"recall: RECALL_CONFIG must be a full path, not {named}")
+    if named != "" and not Path(named).exists():
+        raise SystemExit(f"recall: RECALL_CONFIG names {named}, which does not exist")
+    config = Path(named) if named != "" else config_home / "recall" / "config.toml"
     try:
         return settings_from(config, home, os.environ)
     except (OSError, tomllib.TOMLDecodeError, SettingsError) as error:

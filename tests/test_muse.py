@@ -64,7 +64,7 @@ class MuseHistory(unittest.TestCase):
             run_event({"kind": "terminal", "terminal": "completed"}, 5),
         ]
         self.corpus.write(self.path, entries)
-        parsed = parse_muse_session(str(self.path), 0, [])
+        parsed = parse_muse_session(str(self.path), 0)
         if parsed is None:
             self.fail("Muse session was not parsed")
         self.assertEqual(parsed.metadata.session_id, SESSION)
@@ -134,7 +134,7 @@ class MuseHistory(unittest.TestCase):
                 ),
             ],
         )
-        parsed = parse_muse_session(str(self.path), 0, [])
+        parsed = parse_muse_session(str(self.path), 0)
         if parsed is None:
             self.fail("Muse session was not parsed")
         expected = [

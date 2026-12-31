@@ -10,15 +10,25 @@ from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
 from recall.gone import save_gone_sessions
+from recall.query import spaced
 from recall.scan import ScannedFile, resumable, scan_session_files
 from recall.schema import (
+    SESSION_MESSAGES_SQL,
     create_schema,
     delete_messages,
+    has_schema,
     migrate_message_columns,
     migrate_schema,
 )
+from recall.sources.grok import grok_summary_mtime
 from recall.sources.registry import parse_session
-from recall.transcripts import SessionMetadata, Skip, tail_hash_at
+from recall.transcripts import (
+    ParsedSession,
+    SessionMetadata,
+    Skip,
+    tail_hash_at,
+    transcript_exists,
+)
 from recall.values import (
     fetch_all,
     first_text,
@@ -26,11 +36,13 @@ from recall.values import (
     sql_optional_float,
     sql_optional_text,
     sql_text,
+    widened,
 )
 
 if TYPE_CHECKING:
     from collections.abc import Generator
 
+    from recall.messages import Message
     from recall.settings import Settings
 
 if sys.platform == "win32":
@@ -63,7 +75,7 @@ def index_lock(index: Path) -> Generator[bool]:
             except BlockingIOError:
                 if time.monotonic() >= deadline:
                     print(
-                        "Another process is indexing; searching the current index.",
+                        "Another recall is still indexing, so newer sessions may be missing from these results.",
                         file=sys.stderr,
                     )
                     yield False
@@ -72,7 +84,7 @@ def index_lock(index: Path) -> Generator[bool]:
         yield True
 
 
-PARSER_VERSION = 3
+PARSER_VERSION = 4
 
 
 class Indexed(NamedTuple):
@@ -84,6 +96,7 @@ class Indexed(NamedTuple):
     project: str
     slug: str
     timestamp: int
+    last_active: int
 
 
 def resume_offset(
@@ -98,7 +111,7 @@ def load_indexed_state(conn: sqlite3.Connection) -> dict[str, Indexed]:
     rows = fetch_all(
         conn,
         "SELECT file_path, session_id, mtime, byte_offset, tail_hash, "
-        "parser_version, project, slug, timestamp FROM sessions",
+        "parser_version, project, slug, timestamp, last_active FROM sessions",
     )
     return {
         sql_text(file_path): Indexed(
@@ -110,6 +123,7 @@ def load_indexed_state(conn: sqlite3.Connection) -> dict[str, Indexed]:
             sql_text(project),
             sql_text(slug),
             sql_int(timestamp),
+            sql_int(last_active),
         )
         for (
             file_path,
@@ -121,20 +135,35 @@ def load_indexed_state(conn: sqlite3.Connection) -> dict[str, Indexed]:
             project,
             slug,
             timestamp,
+            last_active,
         ) in rows
     }
 
 
+def continues(
+    conn: sqlite3.Connection, session_id: str, messages: list[Message]
+) -> bool:
+    kept = [
+        (sql_text(role), sql_text(text))
+        for role, text in fetch_all(conn, SESSION_MESSAGES_SQL, (session_id,))
+    ]
+    return messages[: len(kept)] == kept
+
+
 def claim_session_id(
     conn: sqlite3.Connection,
-    session_id: str,
-    fpath: str,
+    parsed: ParsedSession,
     prior: Indexed | None,
     claimed_by: dict[str, str],
 ) -> str:
+    session_id, fpath = parsed.metadata.session_id, parsed.metadata.file_path
     owner = claimed_by.get(session_id)
     if owner is not None and owner != fpath:
-        if prior is not None or Path(owner).exists():
+        if (
+            prior is not None
+            or transcript_exists(owner)
+            or not continues(conn, session_id, parsed.messages)
+        ):
             digest = hashlib.sha256(fpath.encode("utf-8")).hexdigest()[:8]
             session_id = f"{session_id}@{digest}"
         else:
@@ -147,13 +176,16 @@ class IndexRun(NamedTuple):
     indexed: int
     skipped: list[Skip]
     saved_gone: int = 0
+    current: bool = True
 
 
 def current_mtime(scanned: ScannedFile, skipped: list[Skip]) -> float | None:
     if scanned.mtime is not None:
         return scanned.mtime
+    transcript = Path(scanned.path)
+    beside = grok_summary_mtime(transcript.parent) if scanned.source == "grok" else 0.0
     try:
-        return Path(scanned.path).stat().st_mtime
+        return max(transcript.stat().st_mtime, beside)
     except OSError as e:
         skipped.append((scanned.path, str(e)))
         return None
@@ -166,15 +198,15 @@ def record_tail_read(
     resume_point: tuple[float, int, str | None],
 ) -> None:
     mtime, end_offset, tail_hash = resume_point
-    stamps = [t for t in (prior.timestamp, metadata.timestamp) if t != 0]
+    span = widened(metadata.span, prior.timestamp, prior.last_active)
     conn.execute(
-        "UPDATE sessions SET project = ?, slug = ?, timestamp = ?, "
+        "UPDATE sessions SET project = ?, slug = ?, timestamp = ?, last_active = ?, "
         "mtime = ?, byte_offset = ?, tail_hash = ?, parser_version = ? "
         "WHERE session_id = ?",
         (
             first_text(prior.project, metadata.project),
             first_text(prior.slug, metadata.slug),
-            min(stamps) if len(stamps) > 0 else 0,
+            *span,
             mtime,
             end_offset,
             tail_hash,
@@ -192,14 +224,14 @@ def record_full_read(
 ) -> None:
     mtime, end_offset, tail_hash = resume_point
     conn.execute(
-        "INSERT OR REPLACE INTO sessions (session_id, source, file_path, project, slug, timestamp, mtime, byte_offset, tail_hash, parser_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT OR REPLACE INTO sessions (session_id, source, file_path, project, slug, timestamp, last_active, mtime, byte_offset, tail_hash, parser_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             session_id,
             metadata.source,
             metadata.file_path,
             metadata.project,
             metadata.slug,
-            metadata.timestamp,
+            *metadata.span,
             mtime,
             end_offset,
             tail_hash,
@@ -246,16 +278,14 @@ def index_file(
         session_id = prior.session_id
         record_tail_read(conn, prior, result.metadata, resume_point)
     else:
-        session_id = claim_session_id(
-            conn, result.metadata.session_id, scanned.path, prior, claimed_by
-        )
+        session_id = claim_session_id(conn, result, prior, claimed_by)
         if prior is None:
             delete_messages(conn, session_id)
         record_full_read(conn, session_id, result.metadata, resume_point)
 
     conn.executemany(
-        "INSERT INTO messages (session_id, role, text) VALUES (?, ?, ?)",
-        [(session_id, role, text) for role, text in result.messages],
+        "INSERT INTO messages (session_id, role, text, spaced) VALUES (?, ?, ?, ?)",
+        [(session_id, role, text, spaced(text)) for role, text in result.messages],
     )
     return True
 
@@ -314,6 +344,10 @@ def open_index(
                 migrate_schema(conn)
                 migrate_message_columns(conn)
                 run = index_sessions(conn, settings, force=reindex)
+            elif has_schema(conn):
+                run = IndexRun(0, [], current=False)
             else:
-                run = IndexRun(0, [])
+                raise BlockingIOError(
+                    "Another recall is building the first index. Search again when it has finished"
+                )
         yield conn, run

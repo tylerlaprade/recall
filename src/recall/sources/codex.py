@@ -6,22 +6,22 @@ from recall.messages import Message, outcome_row, tool_call_row, turn_message
 from recall.transcripts import (
     ParsedSession,
     SessionMetadata,
-    Skip,
     iter_entries,
     transcript_stem,
 )
 from recall.values import (
     JSONObject,
     JSONValue,
+    Span,
     decoded,
-    earliest,
     first_text,
     json_object,
     json_text,
     parse_iso_timestamp,
+    widened,
 )
 
-CODEX_SKIP_MARKERS = (
+CODEX_HARNESS_MARKERS = (
     "<user_instructions>",
     "<environment_context>",
     "<permissions instructions>",
@@ -43,6 +43,15 @@ def codex_turn(entry: JSONObject) -> tuple[JSONValue, JSONValue]:
         payload = json_object(entry.get("payload", {}))
         return payload.get("role", ""), payload.get("content", "")
     return entry.get("role", ""), entry.get("content", "")
+
+
+CODEX_EVENTS = ("session_meta", "event_msg", "turn_context")
+
+
+def codex_message(entry: JSONObject) -> Message | None:
+    if entry.get("type", "") in CODEX_EVENTS:
+        return None
+    return turn_message(*codex_turn(entry), CODEX_HARNESS_MARKERS)
 
 
 def legacy_codex_cwd(content: JSONValue) -> str:
@@ -137,50 +146,38 @@ def codex_tool_rows(entry: JSONObject) -> list[Message]:
             return []
 
 
-def parse_codex_session(
-    path: str, start: int, skipped: list[Skip]
-) -> ParsedSession | None:
+def parse_codex_session(path: str, start: int) -> ParsedSession:
     session_id = transcript_stem(path)
     project = ""
-    earliest_ts: int | None = None
+    span = Span()
     messages: list[Message] = []
     end_offset = start
 
-    try:
-        for entry, offset in iter_entries(path, start):
-            end_offset = offset
-            if entry.get("record_type") == "state":
-                continue
-            earliest_ts = earliest(
-                earliest_ts, parse_iso_timestamp(entry.get("timestamp"))
-            )
-            messages.extend(codex_tool_rows(entry))
-            etype = entry.get("type", "")
+    for entry, offset in iter_entries(path, start):
+        end_offset = offset
+        if entry.get("record_type") == "state":
+            continue
+        span = widened(span, parse_iso_timestamp(entry.get("timestamp")))
+        messages.extend(codex_tool_rows(entry))
+        etype = entry.get("type", "")
 
-            if etype == "session_meta":
-                payload = json_object(entry.get("payload", {}))
-                session_id = codex_session_id(
-                    json_text(payload.get("id", "")), session_id
-                )
-                project = first_text(project, json_text(payload.get("cwd", "")))
-                continue
-            if etype in ("event_msg", "turn_context"):
-                continue
-            if project == "" and is_legacy_codex_header(entry):
-                session_id = codex_session_id(
-                    json_text(entry.get("id", "")), session_id
-                )
-                continue
+        if etype == "session_meta":
+            payload = json_object(entry.get("payload", {}))
+            session_id = codex_session_id(json_text(payload.get("id", "")), session_id)
+            project = first_text(project, json_text(payload.get("cwd", "")))
+            continue
+        if etype in CODEX_EVENTS:
+            continue
+        if project == "" and is_legacy_codex_header(entry):
+            session_id = codex_session_id(json_text(entry.get("id", "")), session_id)
+            continue
 
-            role, content = codex_turn(entry)
-            if etype != "response_item" and project == "":
-                project = legacy_codex_cwd(content)
-            message = turn_message(role, content, CODEX_SKIP_MARKERS)
-            if message is not None:
-                messages.append(message)
-    except OSError as e:
-        skipped.append((path, str(e)))
-        return None
+        _, content = codex_turn(entry)
+        if etype != "response_item" and project == "":
+            project = legacy_codex_cwd(content)
+        message = codex_message(entry)
+        if message is not None:
+            messages.append(message)
 
     metadata = SessionMetadata(
         session_id,
@@ -188,6 +185,6 @@ def parse_codex_session(
         path,
         project,
         "",
-        0 if earliest_ts is None else earliest_ts,
+        span,
     )
     return ParsedSession(metadata, messages, end_offset)

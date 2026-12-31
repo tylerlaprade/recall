@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 from typing import TYPE_CHECKING
@@ -22,10 +23,19 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
+MAX_STEM_BYTES = 240
+
+
 def gone_file_name(session_id: str, source: str, project: str, timestamp: int) -> str:
     date = format_timestamp(timestamp).replace("unknown", "undated")
     name = session_path(project).name if project != "" else "no-project"
-    return re.sub(r"[^\w.@-]+", "-", f"{date}_{source}_{name}_{session_id}") + ".md"
+    stem = re.sub(r"[^\w.@-]+", "-", f"{date}_{source}_{name}_{session_id}")
+    whole = stem.encode()
+    if len(whole) > MAX_STEM_BYTES:
+        digest = hashlib.sha256(whole).hexdigest()[:16]
+        kept = whole[: MAX_STEM_BYTES - len(digest) - 1].decode(errors="ignore")
+        stem = f"{kept}-{digest}"
+    return f"{stem}.md"
 
 
 def gone_session_text(conn: sqlite3.Connection, row: Sequence[SqlValue]) -> str:

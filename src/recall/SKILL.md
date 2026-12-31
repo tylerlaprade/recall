@@ -60,9 +60,10 @@ Go to the project folder shown in the result, then use its ID:
 
 - `0`: results found.
 - `1`: nothing matched.
-- `2`: the command was wrong.
+- `2`: the command or the search was written wrong. stderr says what to change.
 - `3`: the index could not be read. Report "unknown", never "nothing exists".
-- `4`: some sessions or a machine could not be read, and stderr names them. A missing
+- `4`: some sessions or a machine could not be read, or another recall was still indexing.
+  stderr says which. A missing
   result does not mean that nothing exists.
 - `5`: `recall-read` only. The transcript was deleted. The session did happen: `recall`
   still finds it, and its text is saved in the folder the message names.
@@ -74,4 +75,5 @@ Go to the project folder shown in the result, then use its ID:
   `denied`. Tool output is not indexed.
 - Antigravity records no project folder, so `--project` leaves its sessions out.
 - A word with punctuation, such as `claude-code`, is searched as a phrase.
+- `NOT` goes between two searches, as in `retry NOT timeout`. It can't come first.
 - `recall --paths` prints every place recall reads from and writes to.

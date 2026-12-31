@@ -40,6 +40,12 @@ def objects(value: object) -> list[dict[str, object]]:
     return [cast("dict[str, object]", item) for item in items if isinstance(item, dict)]
 
 
+def copy_folders(name: str, settings: Settings) -> set[str]:
+    return {name} | {
+        host.name for host in settings.hosts if name in {host.name, host.hostname}
+    }
+
+
 def hosts_elsewhere(settings: Settings) -> list[str]:
     return [host.name for host in settings.hosts if host.hostname != settings.hostname]
 

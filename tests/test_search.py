@@ -13,15 +13,14 @@ from typing import override
 
 from support import Corpus, claude_entry, connect, index, run_cli, settings_for
 
-from recall.cli import Arguments, positive_int, search_index
+from recall.cli import positive_int, search_index
 from recall.index import IndexRun
+from recall.query import fts_query
 from recall.schema import create_schema, migrate_message_columns
 from recall.search import (
     Result,
     Scope,
-    ToolRows,
     list_sessions,
-    sanitize_fts_query,
     search,
 )
 from recall.values import (
@@ -53,44 +52,69 @@ def first_text(conn: sqlite3.Connection, sql: str) -> str:
 
 class SanitizeQuery(unittest.TestCase):
     def test_a_hyphenated_word_is_quoted(self) -> None:
-        self.assertEqual(sanitize_fts_query("claude-code"), '"claude-code"')
+        self.assertEqual(fts_query("claude-code"), '"claude-code"')
 
     def test_a_dotted_word_is_quoted(self) -> None:
-        self.assertEqual(sanitize_fts_query("recall.py"), '"recall.py"')
+        self.assertEqual(fts_query("recall.py"), '"recall.py"')
 
     def test_a_slash_is_quoted(self) -> None:
-        self.assertEqual(sanitize_fts_query("CI/CD"), '"CI/CD"')
+        self.assertEqual(fts_query("CI/CD"), '"CI/CD"')
 
     def test_an_apostrophe_is_quoted(self) -> None:
-        self.assertEqual(sanitize_fts_query("don't"), '"don\'t"')
+        self.assertEqual(fts_query("don't"), '"don\'t"')
 
     def test_plain_words_are_untouched(self) -> None:
-        self.assertEqual(sanitize_fts_query("gpg prewarm"), "gpg prewarm")
+        self.assertEqual(fts_query("gpg prewarm"), "gpg prewarm")
 
     def test_operators_are_untouched(self) -> None:
-        self.assertEqual(sanitize_fts_query("rust AND async"), "rust AND async")
-        self.assertEqual(sanitize_fts_query("tauri OR electron"), "tauri OR electron")
+        self.assertEqual(fts_query("rust AND async"), "rust AND async")
+        self.assertEqual(fts_query("tauri OR electron"), "tauri OR electron")
 
     def test_a_prefix_search_is_untouched(self) -> None:
-        self.assertEqual(sanitize_fts_query("buffer*"), "buffer*")
+        self.assertEqual(fts_query("buffer*"), "buffer*")
 
     def test_a_quoted_phrase_is_left_alone(self) -> None:
-        self.assertEqual(
-            sanitize_fts_query('"exactly this-phrase"'), '"exactly this-phrase"'
-        )
+        self.assertEqual(fts_query('"exactly this-phrase"'), '"exactly this-phrase"')
 
     def test_punctuation_outside_a_quoted_phrase_is_still_quoted(self) -> None:
         self.assertEqual(
-            sanitize_fts_query('pre-commit "left alone"'),
+            fts_query('pre-commit "left alone"'),
             '"pre-commit" "left alone"',
         )
 
     def test_an_unbalanced_quote_is_closed_rather_than_left_dangling(self) -> None:
-        self.assertEqual(sanitize_fts_query('foo "bar'), 'foo "bar"')
+        self.assertEqual(fts_query('foo "bar'), 'foo "bar"')
+
+    def test_parentheses_group(self) -> None:
+        self.assertEqual(
+            fts_query("retry AND (timeout OR backoff)"),
+            "retry AND ( timeout OR backoff )",
+        )
+        self.assertEqual(fts_query("((a OR b) c)"), "( ( a OR b ) AND c )")
+
+    def test_a_group_beside_a_word_means_both(self) -> None:
+        self.assertEqual(fts_query("retry (a OR b)"), "retry AND ( a OR b )")
+        self.assertEqual(fts_query('(a OR b) "c d"'), '( a OR b ) AND "c d"')
+
+    def test_a_call_keeps_its_own_parentheses(self) -> None:
+        self.assertEqual(fts_query("main()"), '"main()"')
+        self.assertEqual(fts_query("(main() OR run(x))"), '( "main()" OR "run(x)" )')
+
+    def test_parentheses_that_do_not_pair_up_are_dropped(self) -> None:
+        self.assertEqual(fts_query("retry) (a"), "retry a")
+        self.assertEqual(fts_query(":( retry"), '":(" retry')
+
+    def test_empty_parentheses_are_dropped(self) -> None:
+        self.assertEqual(fts_query("retry ()"), "retry")
+
+    def test_a_word_in_an_unspaced_script_becomes_a_phrase(self) -> None:
+        self.assertEqual(fts_query("潮汐"), '"潮 汐"')
+        self.assertEqual(fts_query("潮汐*"), '"潮 汐"*')
+        self.assertEqual(fts_query('"issue化"'), '"issue 化"')
 
     def test_an_empty_query_stays_empty(self) -> None:
-        self.assertEqual(sanitize_fts_query(""), "")
-        self.assertEqual(sanitize_fts_query("   "), "")
+        self.assertEqual(fts_query(""), "")
+        self.assertEqual(fts_query("   "), "")
 
 
 class SearchEndToEnd(unittest.TestCase):
@@ -144,15 +168,10 @@ class SearchEndToEnd(unittest.TestCase):
         try:
             statements: list[str] = []
             conn.set_trace_callback(statements.append)
-            args = Arguments()
-            args.query = "gardening"
-            args.project = None
-            args.days = None
-            args.source = None
-            args.limit = 3
-            args.tools = ToolRows.INCLUDE
             settings = settings_for(self.corpus, self.db)
-            listing = search_index(args, conn, IndexRun(0, []), 0, settings)
+            listing = search_index(
+                "gardening", Scope(limit=3), conn, IndexRun(0, []), settings
+            )
         finally:
             conn.close()
         self.assertEqual(len(listing.shown), 1)
@@ -161,6 +180,34 @@ class SearchEndToEnd(unittest.TestCase):
 
     def test_a_term_that_is_not_there_finds_nothing(self) -> None:
         self.assertEqual(self.search("bicycle"), [])
+
+    def test_parentheses_change_what_matches(self) -> None:
+        self.corpus.claude_session(
+            "abababab-0000-4000-8000-000000000001", [claude_entry("periwinkle tides")]
+        )
+        out, _, code = run_cli(
+            self.corpus, self.db, "(periwinkle OR foo) AND nosuchword"
+        )
+        self.assertEqual((out, code), ("No matching sessions found.\n", 1))
+        out, _, code = run_cli(self.corpus, self.db, "(periwinkle OR foo) AND tides")
+        self.assertEqual(code, 0)
+        self.assertIn("Found 1 session (", out)
+
+    def test_a_word_inside_an_unspaced_sentence_is_found(self) -> None:
+        for number, text in enumerate(
+            ("今日は潮汐の表を直した", "修复了重试逻辑的问题", "오늘은재시도를고쳤다")
+        ):
+            self.corpus.claude_session(
+                f"abababab-0000-4000-8000-00000000001{number}", [claude_entry(text)]
+            )
+        for word in ("潮汐", "重试", "재시도"):
+            with self.subTest(word=word):
+                out, _, code = run_cli(self.corpus, self.db, word)
+                self.assertEqual(code, 0)
+                self.assertIn("Found 1 session (", out)
+        out, _, _ = run_cli(self.corpus, self.db, "潮汐")
+        self.assertIn("**潮汐**", out)
+        self.assertEqual(run_cli(self.corpus, self.db, "汐潮")[2], 1)
 
     def test_filtering_by_source(self) -> None:
         self.assertEqual(len(self.search("gardening", Scope(source="claude"))), 1)
@@ -369,11 +416,11 @@ class Filters(unittest.TestCase):
     def test_no_filter_finds_them_all(self) -> None:
         self.assertEqual(len(self.search()), 3)
 
-    def test_project_matches_by_prefix(self) -> None:
+    def test_project_matches_the_folder_and_not_a_longer_name(self) -> None:
         self.assertEqual(
-            self.projects(self.search(Scope(project="/work/alpha"))),
-            ["/work/alpha", "/work/alphabet"],
+            self.projects(self.search(Scope(project="/work/alpha"))), ["/work/alpha"]
         )
+        self.assertEqual(len(self.search(Scope(project="/work"))), 3)
 
     def test_project_excludes_what_it_should(self) -> None:
         self.assertEqual(
@@ -395,7 +442,7 @@ class Filters(unittest.TestCase):
     def test_filters_combine(self) -> None:
         self.assertEqual(
             self.projects(self.search(Scope(project="/work/alpha", days=30))),
-            ["/work/alpha", "/work/alphabet"],
+            ["/work/alpha"],
         )
         self.assertEqual(self.search(Scope(project="/work/beta", days=30)), [])
 

@@ -232,7 +232,7 @@ class SessionIndex(unittest.TestCase):
     def test_deleting_a_session_leaves_the_others(self) -> None:
         create_schema(self.conn)
         self.conn.executemany(
-            "INSERT INTO messages VALUES (?, 'user', ?)",
+            "INSERT INTO messages VALUES (?, 'user', ?, '')",
             [("s1", "gone soon"), ("s2", "stays"), ("s1", "also gone")],
         )
         delete_messages(self.conn, "s1")

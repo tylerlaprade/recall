@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from recall.messages import (
@@ -10,15 +11,16 @@ from recall.messages import (
     turn_message,
     turn_role,
 )
-from recall.transcripts import ParsedSession, SessionMetadata, Skip, iter_entries
+from recall.transcripts import ParsedSession, SessionMetadata, iter_entries
 from recall.values import (
     JSONObject,
     JSONValue,
-    earliest,
+    Span,
     first_text,
     json_object,
     json_text,
     parse_iso_timestamp,
+    widened,
 )
 
 
@@ -43,6 +45,25 @@ def claude_turn(entry: JSONObject) -> tuple[str, JSONValue] | None:
     if isinstance(message, str):
         return role, message
     return role, entry.get("content", "")
+
+
+CLAUDE_REMINDER = re.compile(r"<system-reminder>.*?</system-reminder>\s*", re.DOTALL)
+
+
+HARNESS_ORIGINS = ("", "task-notification")
+
+
+def claude_message(entry: JSONObject) -> Message | None:
+    turn = claude_turn(entry)
+    if turn is None:
+        return None
+    origin = json_text(json_object(entry.get("origin")).get("kind"))
+    if entry.get("isMeta") is True and origin in HARNESS_ORIGINS:
+        return None
+    message = turn_message(*turn)
+    if message is None or message[0] != "user" or "<system-reminder>" not in message[1]:
+        return message
+    return turn_message("user", CLAUDE_REMINDER.sub("", message[1]).rstrip())
 
 
 CLAUDE_CALL_BLOCKS = ("tool_use", "server_tool_use")
@@ -72,35 +93,26 @@ def claude_tool_rows(entry: JSONObject) -> list[Message]:
     ]
 
 
-def parse_claude_session(
-    path: str, start: int, skipped: list[Skip]
-) -> ParsedSession | None:
+def parse_claude_session(path: str, start: int) -> ParsedSession:
     project = ""
     slug = ""
-    earliest_ts: int | None = None
+    span = Span()
     messages: list[Message] = []
     end_offset = start
 
-    try:
-        for entry, offset in iter_entries(path, start):
-            end_offset = offset
-            project = first_text(project, json_text(entry.get("cwd", "")))
-            slug = first_text(
-                slug,
-                json_text(entry.get("slug", "")),
-                json_text(entry.get("leafName", "")),
-            )
-            earliest_ts = earliest(
-                earliest_ts, parse_iso_timestamp(entry.get("timestamp"))
-            )
-            turn = claude_turn(entry)
-            message = turn_message(*turn, ()) if turn is not None else None
-            if message is not None:
-                messages.append(message)
-            messages.extend(claude_tool_rows(entry))
-    except OSError as e:
-        skipped.append((path, str(e)))
-        return None
+    for entry, offset in iter_entries(path, start):
+        end_offset = offset
+        project = first_text(project, json_text(entry.get("cwd", "")))
+        slug = first_text(
+            slug,
+            json_text(entry.get("slug", "")),
+            json_text(entry.get("leafName", "")),
+        )
+        span = widened(span, parse_iso_timestamp(entry.get("timestamp")))
+        message = claude_message(entry)
+        if message is not None:
+            messages.append(message)
+        messages.extend(claude_tool_rows(entry))
 
     metadata = SessionMetadata(
         Path(path).stem,
@@ -108,6 +120,6 @@ def parse_claude_session(
         path,
         project,
         slug,
-        0 if earliest_ts is None else earliest_ts,
+        span,
     )
     return ParsedSession(metadata, messages, end_offset)

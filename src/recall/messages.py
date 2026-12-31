@@ -11,16 +11,20 @@ TEXT_BLOCK_TYPES = {"text", "input_text", "output_text"}
 CONVERSATION_ROLES = ("user", "assistant")
 
 
-def extract_text(content: JSONValue) -> str:
+def extract_text(content: JSONValue, markers: tuple[str, ...] = ()) -> str:
     if isinstance(content, str):
-        return content
+        return "" if content.lstrip().startswith(markers) else content
     if isinstance(content, list):
         parts = [
             json_text(block.get("text", ""))
             for block in content
             if isinstance(block, dict) and block.get("type", "") in TEXT_BLOCK_TYPES
         ]
-        return "\n".join(filter(None, parts))
+        return "\n".join(
+            part
+            for part in parts
+            if part != "" and not part.lstrip().startswith(markers)
+        )
     return ""
 
 
@@ -33,14 +37,12 @@ def turn_role(entry_type: JSONValue) -> str | None:
 
 
 def turn_message(
-    role: JSONValue, content: JSONValue, skip_markers: tuple[str, ...]
+    role: JSONValue, content: JSONValue, harness_markers: tuple[str, ...] = ()
 ) -> Message | None:
     if not isinstance(role, str) or role not in CONVERSATION_ROLES:
         return None
-    text = extract_text(content)
-    if text == "" or any(marker in text for marker in skip_markers):
-        return None
-    return role, text
+    text = extract_text(content, harness_markers if role == "user" else ())
+    return (role, text) if text.strip() != "" else None
 
 
 TOOL_ROLE = "tool"

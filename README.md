@@ -12,7 +12,7 @@ With recall, Claude can look it up:
 
 ```console
 $ recall "retry jitter"
-Found 1 sessions (index: 2 sessions, 3 messages):
+Found 1 session (index: 2 sessions, 3 messages):
 
 [1] 2026-12-22 | 019b46aa-11f | api [codex]
     /home/sam/api

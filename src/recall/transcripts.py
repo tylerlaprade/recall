@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import hashlib
-import json
+import sqlite3
 from compression import zstd
+from contextlib import closing
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
-from recall.values import JSONObject, parse_json
+from recall.values import JSONObject, Span, fetch_one, parse_json
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -17,7 +18,18 @@ if TYPE_CHECKING:
 COMPRESSED = ".zst"
 
 
-OPENCODE_PATH_SEP = "#"
+OPENCODE_PATH_SEP = ".db#"
+
+
+UNREADABLE = (
+    OSError,
+    EOFError,
+    ValueError,
+    OverflowError,
+    RecursionError,
+    sqlite3.Error,
+    zstd.ZstdError,
+)
 
 
 Skip = tuple[str, str]
@@ -54,7 +66,7 @@ def iter_entries(path: str, start: int = 0) -> Iterator[tuple[JSONObject, int]]:
             continue
         try:
             entry = parse_json(stripped)
-        except json.JSONDecodeError:
+        except ValueError:
             continue
         if isinstance(entry, dict):
             yield entry, offset
@@ -81,7 +93,7 @@ class SessionMetadata(NamedTuple):
     file_path: str
     project: str
     slug: str
-    timestamp: int
+    span: Span
 
 
 class ParsedSession(NamedTuple):
@@ -90,11 +102,32 @@ class ParsedSession(NamedTuple):
     end_offset: int
 
 
+def opencode_session_exists(path: str) -> bool:
+    database, session_id = split_opencode_path(path)
+    try:
+        with closing(sqlite3.connect(database)) as conn:
+            found = fetch_one(conn, "SELECT 1 FROM session WHERE id = ?", (session_id,))
+    except sqlite3.Error:
+        return True
+    return found is not None
+
+
 def transcript_exists(path: str) -> bool:
-    file_part = split_opencode_path(path)[0] if OPENCODE_PATH_SEP in path else path
-    return Path(file_part).exists()
+    inside_database = OPENCODE_PATH_SEP in path
+    try:
+        _ = Path(split_opencode_path(path)[0] if inside_database else path).stat()
+    except FileNotFoundError, NotADirectoryError:
+        return False
+    except OSError, ValueError:
+        return True
+    return not inside_database or opencode_session_exists(path)
+
+
+def opencode_path(database: Path, session_id: str) -> str:
+    return f"{database}#{session_id}"
 
 
 def split_opencode_path(path: str) -> tuple[str, str]:
-    db_path, _, session_id = path.rpartition(OPENCODE_PATH_SEP)
+    folder_and_name, _, session_id = path.rpartition(OPENCODE_PATH_SEP)
+    db_path = f"{folder_and_name}.db"
     return db_path, session_id

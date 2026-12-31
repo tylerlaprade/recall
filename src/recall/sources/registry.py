@@ -2,12 +2,17 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from recall.sources.antigravity import antigravity_tool_rows, parse_antigravity_session
-from recall.sources.claude import claude_tool_rows, parse_claude_session
-from recall.sources.codex import codex_tool_rows, parse_codex_session
-from recall.sources.grok import grok_tool_rows, parse_grok_session
-from recall.sources.muse import muse_tool_rows, parse_muse_session
+from recall.sources.antigravity import (
+    antigravity_message,
+    antigravity_tool_rows,
+    parse_antigravity_session,
+)
+from recall.sources.claude import claude_message, claude_tool_rows, parse_claude_session
+from recall.sources.codex import codex_message, codex_tool_rows, parse_codex_session
+from recall.sources.grok import grok_message, grok_tool_rows, parse_grok_session
+from recall.sources.muse import muse_message, muse_tool_rows, parse_muse_session
 from recall.sources.opencode import parse_opencode_session
+from recall.transcripts import UNREADABLE
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -19,7 +24,7 @@ if TYPE_CHECKING:
 APPEND_ONLY_SOURCES = {"claude", "codex", "antigravity", "muse"}
 
 
-FILE_PARSERS: dict[str, Callable[[str, int, list[Skip]], ParsedSession | None]] = {
+FILE_PARSERS: dict[str, Callable[[str, int], ParsedSession]] = {
     "claude": parse_claude_session,
     "codex": parse_codex_session,
     "grok": parse_grok_session,
@@ -40,9 +45,23 @@ TOOL_ROW_READERS: dict[str, Callable[[JSONObject], list[Message]]] = {
 }
 
 
+MESSAGE_READERS: dict[str, Callable[[JSONObject], Message | None]] = {
+    "claude": claude_message,
+    "codex": codex_message,
+    "grok": grok_message,
+    "antigravity": antigravity_message,
+    "muse": muse_message,
+}
+
+
 def parse_session(
     path: str, source: str, start: int, skipped: list[Skip]
 ) -> ParsedSession | None:
-    if source == "opencode":
-        return parse_opencode_session(path, skipped)
-    return FILE_PARSERS[source](path, start, skipped)
+    try:
+        _ = path.encode()
+        if source == "opencode":
+            return parse_opencode_session(path)
+        return FILE_PARSERS[source](path, start)
+    except UNREADABLE as error:
+        skipped.append((path, str(error)))
+        return None

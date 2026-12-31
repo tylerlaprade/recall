@@ -12,9 +12,9 @@ from urllib.parse import quote
 
 from recall.cli import run
 from recall.index import index_sessions
-from recall.schema import create_schema, migrate_schema
+from recall.schema import create_schema, migrate_message_columns, migrate_schema
 from recall.settings import SSH, SessionRoots, Settings
-from recall.transcripts import OPENCODE_PATH_SEP
+from recall.transcripts import opencode_path
 from recall.values import JSONObject, fetch_all, sql_int, sql_text
 
 if TYPE_CHECKING:
@@ -229,6 +229,7 @@ class Corpus:
         self.root: Path = Path(root)
         self.claude: Path = self.root / "claude" / "projects"
         self.codex: Path = self.root / "codex" / "sessions"
+        self.codex_archived: Path = self.root / "codex" / "archived_sessions"
         self.grok: Path = self.root / "grok" / "sessions"
         self.antigravity: Path = self.root / "antigravity" / "brain"
         self.muse: Path = self.root / "muse" / "sessions"
@@ -364,7 +365,7 @@ class Corpus:
             conn.commit()
         finally:
             conn.close()
-        return f"{self.opencode_db}{OPENCODE_PATH_SEP}{session_id}"
+        return opencode_path(self.opencode_db, session_id)
 
 
 OPENCODE_CREATED_MS = 1_800_000_000_000
@@ -379,6 +380,7 @@ def settings_for(corpus: Corpus, db_path: Path | str) -> Settings:
         roots=SessionRoots(
             claude=corpus.claude,
             codex=corpus.codex,
+            codex_archived=corpus.codex_archived,
             grok=corpus.grok,
             antigravity=corpus.antigravity,
             muse=corpus.muse,
@@ -413,6 +415,7 @@ def connect(db_path: Path | str) -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode=WAL")
     create_schema(conn)
     migrate_schema(conn)
+    migrate_message_columns(conn)
     return conn
 
 

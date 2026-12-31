@@ -5,7 +5,7 @@ import sqlite3
 import time
 from datetime import datetime
 from pathlib import PurePath, PureWindowsPath
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -18,7 +18,18 @@ type JSONValue = (
 JSONObject = dict[str, JSONValue]
 
 
-parse_json: Callable[[str], JSONValue] = json.loads
+load_json: Callable[[str], JSONValue] = json.loads
+
+
+def parse_json(text: str) -> JSONValue:
+    try:
+        value = load_json(text)
+        if "\\ud" not in text and "\\uD" not in text:
+            return value
+        whole = json.dumps(value, ensure_ascii=False).encode("utf-8", "replace")
+        return load_json(whole.decode("utf-8"))
+    except RecursionError as error:
+        raise ValueError("the JSON is nested too deeply") from error
 
 
 type SqlValue = int | float | str | bytes | None
@@ -90,26 +101,33 @@ def sql_count(conn: sqlite3.Connection, sql: str) -> int:
     return sql_int(row[0]) if row is not None else 0
 
 
+LATEST_MS = 253_402_300_800_000
+
+
+def in_calendar(ms: int) -> int | None:
+    return ms if 0 < ms < LATEST_MS else None
+
+
 def parse_iso_timestamp(ts_str: JSONValue) -> int | None:
     try:
         if isinstance(ts_str, (int, float)):
-            return int(ts_str)
+            return in_calendar(int(ts_str))
         if not isinstance(ts_str, str) or ts_str == "":
             return None
         dt = datetime.fromisoformat(ts_str)
-        return int(dt.timestamp() * 1000)
+        return in_calendar(int(dt.timestamp() * 1000))
     except ValueError, TypeError, OverflowError:
         return None
 
 
-def earliest(current: int | None, candidate: int | None) -> int | None:
-    if (
-        candidate is not None
-        and candidate != 0
-        and (current is None or candidate < current)
-    ):
-        return candidate
-    return current
+class Span(NamedTuple):
+    first: int = 0
+    last: int = 0
+
+
+def widened(span: Span, *moments: int | None) -> Span:
+    known = [moment for moment in (*span, *moments) if moment not in (None, 0)]
+    return Span(min(known), max(known)) if known != [] else span
 
 
 def compact_json(value: JSONValue) -> str:
@@ -121,7 +139,7 @@ def decoded(value: JSONValue) -> JSONValue:
         return value
     try:
         return parse_json(value)
-    except json.JSONDecodeError:
+    except ValueError:
         return value
 
 
@@ -138,3 +156,14 @@ def format_timestamp(ts_ms: float | None) -> str:
         return time.strftime("%Y-%m-%d", time.localtime(ts))
     except OSError, ValueError, TypeError:
         return "unknown"
+
+
+CONTROL_CODES = dict.fromkeys({*range(32), *range(127, 160)} - {ord("\n"), ord("\t")})
+
+
+def printable(text: str) -> str:
+    return text.translate(CONTROL_CODES)
+
+
+def counted(number: int, noun: str) -> str:
+    return f"{number} {noun}" if number == 1 else f"{number} {noun}s"

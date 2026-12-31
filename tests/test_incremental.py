@@ -878,6 +878,16 @@ class SessionScan(unittest.TestCase):
 
         self.assertEqual(self.scanned(), {str(path) for path in kept})
 
+    def test_archived_and_subagent_sessions_are_found(self) -> None:
+        archived = self.corpus.write(
+            self.corpus.codex_archived / "rollout-a.jsonl", [codex_entry("archived")]
+        )
+        day = self.corpus.muse / "2026" / "01" / "01" / "parent"
+        subagent = self.corpus.write(
+            day / "subagent" / "child" / "session.jsonl", [{"payload_type": "x"}]
+        )
+        self.assertEqual(self.scanned(), {str(archived), str(subagent)})
+
     def test_symlinked_directories_are_followed(self) -> None:
         elsewhere = Path(self.tmp.name) / "elsewhere"
         self.corpus.write(elsewhere / "nested" / "s.jsonl", [claude_entry("linked")])

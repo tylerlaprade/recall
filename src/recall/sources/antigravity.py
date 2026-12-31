@@ -4,14 +4,15 @@ import re
 from pathlib import Path
 
 from recall.messages import Message, outcome_row, tool_call_row
-from recall.transcripts import ParsedSession, SessionMetadata, Skip, iter_entries
+from recall.transcripts import ParsedSession, SessionMetadata, iter_entries
 from recall.values import (
     JSONObject,
+    Span,
     decoded,
-    earliest,
     json_object,
     json_text,
     parse_iso_timestamp,
+    widened,
 )
 
 ANTIGRAVITY_USER_STEP = ("USER_EXPLICIT", "USER_INPUT")
@@ -56,27 +57,19 @@ def antigravity_tool_rows(entry: JSONObject) -> list[Message]:
     return rows
 
 
-def parse_antigravity_session(
-    path: str, start: int, skipped: list[Skip]
-) -> ParsedSession | None:
+def parse_antigravity_session(path: str, start: int) -> ParsedSession:
     session_id = Path(path).parents[2].name
-    earliest_ts: int | None = None
+    span = Span()
     messages: list[Message] = []
     end_offset = start
 
-    try:
-        for entry, offset in iter_entries(path, start):
-            end_offset = offset
-            earliest_ts = earliest(
-                earliest_ts, parse_iso_timestamp(entry.get("created_at"))
-            )
-            message = antigravity_message(entry)
-            if message is not None:
-                messages.append(message)
-            messages.extend(antigravity_tool_rows(entry))
-    except OSError as e:
-        skipped.append((path, str(e)))
-        return None
+    for entry, offset in iter_entries(path, start):
+        end_offset = offset
+        span = widened(span, parse_iso_timestamp(entry.get("created_at")))
+        message = antigravity_message(entry)
+        if message is not None:
+            messages.append(message)
+        messages.extend(antigravity_tool_rows(entry))
 
     metadata = SessionMetadata(
         session_id,
@@ -84,6 +77,6 @@ def parse_antigravity_session(
         path,
         "",
         "",
-        0 if earliest_ts is None else earliest_ts,
+        span,
     )
     return ParsedSession(metadata, messages, end_offset)

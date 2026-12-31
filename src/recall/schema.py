@@ -3,6 +3,7 @@ from __future__ import annotations
 import sys
 from typing import TYPE_CHECKING
 
+from recall.query import spaced
 from recall.values import fetch_all, fetch_one, sql_text
 
 if TYPE_CHECKING:
@@ -21,17 +22,31 @@ def create_schema(conn: sqlite3.Connection) -> None:
             mtime REAL,
             byte_offset INTEGER DEFAULT 0,
             tail_hash TEXT,
-            parser_version INTEGER DEFAULT 0
+            parser_version INTEGER DEFAULT 0,
+            last_active INTEGER DEFAULT 0
         );
+
+        CREATE TABLE IF NOT EXISTS identity (id TEXT NOT NULL);
 
         CREATE VIRTUAL TABLE IF NOT EXISTS messages USING fts5(
             session_id UNINDEXED,
             role UNINDEXED,
             text,
+            spaced,
             tokenize='porter unicode61'
         );
     """)
     conn.execute(SESSION_INDEX_SQL)
+    conn.execute(
+        "INSERT INTO identity SELECT lower(hex(randomblob(16))) "
+        "WHERE NOT EXISTS (SELECT 1 FROM identity)"
+    )
+    conn.commit()
+
+
+def index_identity(conn: sqlite3.Connection) -> str:
+    row = fetch_one(conn, "SELECT id FROM identity")
+    return "" if row is None else sql_text(row[0])
 
 
 SESSION_INDEX_SQL = (
@@ -55,12 +70,20 @@ def delete_messages(conn: sqlite3.Connection, session_id: str) -> None:
     conn.execute(DELETE_SESSION_SQL, (session_id,))
 
 
+def has_schema(conn: sqlite3.Connection) -> bool:
+    return (
+        fetch_one(conn, "SELECT 1 FROM sqlite_master WHERE name = 'identity'")
+        is not None
+    )
+
+
 ADDED_COLUMNS = (
     ("source", "TEXT DEFAULT 'claude'"),
     ("file_path", "TEXT DEFAULT ''"),
     ("byte_offset", "INTEGER DEFAULT 0"),
     ("tail_hash", "TEXT"),
     ("parser_version", "INTEGER DEFAULT 0"),
+    ("last_active", "INTEGER DEFAULT 0"),
 )
 
 
@@ -73,18 +96,21 @@ def migrate_schema(conn: sqlite3.Connection) -> None:
             conn.execute(f"ALTER TABLE sessions ADD COLUMN {name} {definition}")
     if "parser_version" not in present:
         conn.execute("UPDATE sessions SET parser_version = 1")
+    if "last_active" not in present:
+        conn.execute("UPDATE sessions SET last_active = timestamp")
     conn.commit()
 
 
 def migrate_message_columns(conn: sqlite3.Connection) -> None:
     schema = fetch_one(conn, "SELECT sql FROM sqlite_master WHERE name = 'messages'")
-    if schema is None or "role UNINDEXED" in sql_text(schema[0]):
+    if schema is None or "spaced" in sql_text(schema[0]):
         return
 
     print(
-        "Rebuilding the message index so roles are no longer searchable...",
+        "Rebuilding the message index so it finds Chinese, Japanese and Korean words. This happens once.",
         file=sys.stderr,
     )
+    conn.create_function("spaced", 1, spaced, deterministic=True)
     conn.execute("BEGIN")
     try:
         conn.execute("""
@@ -92,12 +118,13 @@ def migrate_message_columns(conn: sqlite3.Connection) -> None:
                 session_id UNINDEXED,
                 role UNINDEXED,
                 text,
+                spaced,
                 tokenize='porter unicode61'
             )
         """)
         conn.execute(
-            "INSERT INTO messages_rebuilt(session_id, role, text) "
-            "SELECT session_id, role, text FROM messages"
+            "INSERT INTO messages_rebuilt(session_id, role, text, spaced) "
+            "SELECT session_id, role, text, spaced(text) FROM messages"
         )
         conn.execute("DROP TABLE messages")
         conn.execute("ALTER TABLE messages_rebuilt RENAME TO messages")

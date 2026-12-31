@@ -2,15 +2,18 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sqlite3
 import sys
 import time
+from pathlib import Path, PureWindowsPath
 from typing import TYPE_CHECKING
 
 from recall import exits
 from recall.hosts import (
     ALL_HOSTS,
     HostError,
+    copy_folders,
     hosts_always_searched,
     hosts_named,
     run_on,
@@ -22,24 +25,33 @@ from recall.listing import (
     listing_from_json,
     listing_json,
     print_listing,
-    without_copies_of,
+    without_copies,
 )
-from recall.search import Scope, ToolRows, list_sessions, search
+from recall.schema import index_identity
+from recall.search import (
+    QueryError,
+    Scope,
+    ToolRows,
+    check_query,
+    inside,
+    list_sessions,
+    search,
+)
 from recall.settings import Settings, load_settings
 from recall.sources.registry import SOURCES
 from recall.transcripts import Skip, transcript_exists
-from recall.values import sql_count
+from recall.values import counted, sql_count
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
-    from pathlib import Path
+    from collections.abc import Collection, Iterable, Mapping, Sequence
 
 MAX_NAMED_SKIPS = 10
+NO_SUCH_COMMAND = 127
 
 
 def report_skipped(skipped: list[Skip]) -> None:
     count = len(skipped)
-    noun = "file" if count == 1 else "files"
+    noun = "file or folder" if count == 1 else "files or folders"
     print(f"Skipped {count} session {noun} during indexing:", file=sys.stderr)
     for path, reason in skipped[:MAX_NAMED_SKIPS]:
         print(f"  {path}: {reason}", file=sys.stderr)
@@ -54,6 +66,22 @@ def positive_int(value: str) -> int:
     return number
 
 
+def project_folder(text: str) -> str:
+    if text == "" or PureWindowsPath(text).drive != "":
+        return text.rstrip("\\/")
+    try:
+        return os.path.normpath(Path(text).expanduser().absolute())
+    except RuntimeError as error:
+        raise argparse.ArgumentTypeError(str(error)) from error
+
+
+def from_home(folder: str) -> str:
+    home = str(Path.home())
+    if not inside(folder, home):
+        return folder
+    return f"~{folder.removeprefix(home)}"
+
+
 class Arguments(argparse.Namespace):
     query: str | None
     project: str | None
@@ -63,6 +91,7 @@ class Arguments(argparse.Namespace):
     tools: ToolRows
     reindex: bool
     host: list[str] | None
+    without_copies_of: list[str]
     json: bool
     paths: bool
 
@@ -79,7 +108,8 @@ def parse_arguments(argv: Sequence[str] | None) -> Arguments:
     )
     parser.add_argument(
         "--project",
-        help="only sessions whose folder starts with this path",
+        type=project_folder,
+        help="only sessions from this folder or one inside it",
     )
     parser.add_argument(
         "--days", type=int, help="only sessions from the last DAYS days"
@@ -119,6 +149,13 @@ def parse_arguments(argv: Sequence[str] | None) -> Arguments:
         help=f"also search this machine over SSH, in its own index; repeat for more, or give {ALL_HOSTS} for every host in the config file",
     )
     parser.add_argument(
+        "--without-copies-of",
+        action="append",
+        default=[],
+        metavar="HOST",
+        help="leave out the sessions copied here from this machine",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         help="print this machine's results as one line of JSON",
@@ -134,14 +171,27 @@ def parse_arguments(argv: Sequence[str] | None) -> Arguments:
     return args
 
 
-def search_here(args: Arguments, settings: Settings) -> Listing:
+def unreadable(host: str) -> Listing:
+    return Listing(host, "", "Found", 0, 0, [], "", exits.BROKEN_INDEX)
+
+
+def search_here(args: Arguments, without: Sequence[str], settings: Settings) -> Listing:
     t0 = time.time()
+    folders = tuple(
+        str(settings.copies / folder)
+        for name in (*args.without_copies_of, *without)
+        for folder in copy_folders(name, settings)
+    )
     try:
         with open_index(settings, reindex=args.reindex) as (conn, run):
-            return search_index(args, conn, run, time.time() - t0, settings)
+            scope = Scope(
+                args.project, args.days, args.source, args.limit, args.tools, folders
+            )
+            report_run(run, time.time() - t0, settings)
+            return search_index(args.query, scope, conn, run, settings)
     except (sqlite3.Error, OSError) as e:
         print(f"Cannot use the index at {settings.index}: {e}", file=sys.stderr)
-        return Listing(settings.hostname, "Found", 0, 0, [], "", exits.BROKEN_INDEX)
+        return unreadable(settings.hostname)
 
 
 def copied_from(file_path: str, copies: Path) -> str | None:
@@ -153,28 +203,30 @@ def copied_from(file_path: str, copies: Path) -> str | None:
     )
 
 
-def search_index(
-    args: Arguments,
-    conn: sqlite3.Connection,
-    run: IndexRun,
-    index_time: float,
-    settings: Settings,
-) -> Listing:
+def report_run(run: IndexRun, seconds: float, settings: Settings) -> None:
     if run.indexed > 0:
-        print(f"Indexed {run.indexed} sessions in {index_time:.1f}s", file=sys.stderr)
-    if run.saved_gone > 0:
         print(
-            f"Saved {run.saved_gone} sessions whose transcripts are gone to {settings.gone}",
+            f"Indexed {counted(run.indexed, 'session')} in {seconds:.1f}s",
             file=sys.stderr,
         )
-
-    degraded = bool(run.skipped)
-    if degraded:
+    if run.saved_gone > 0:
+        print(
+            f"Saved {counted(run.saved_gone, 'session')} whose transcripts are gone to {settings.gone}",
+            file=sys.stderr,
+        )
+    if run.skipped != []:
         report_skipped(run.skipped)
 
-    scope = Scope(args.project, args.days, args.source, args.limit, args.tools)
-    if args.query is not None and args.query != "":
-        results = search(conn, args.query, scope)
+
+def search_index(
+    query: str | None,
+    scope: Scope,
+    conn: sqlite3.Connection,
+    run: IndexRun,
+    settings: Settings,
+) -> Listing:
+    if query is not None and query != "":
+        results = search(conn, query, scope)
         nothing_found = "No matching sessions found"
         header_verb = "Found"
     else:
@@ -182,11 +234,6 @@ def search_index(
         nothing_found = "No sessions in the time window"
         header_verb = "Listed"
 
-    if len(results) == 0:
-        exit_code = exits.DEGRADED_INDEX if degraded else exits.NO_RESULTS
-        return Listing(
-            settings.hostname, header_verb, 0, 0, [], nothing_found, exit_code
-        )
     total_sessions = sql_count(conn, "SELECT COUNT(*) FROM sessions")
     total_messages = sql_count(conn, "SELECT COUNT(*) FROM messages_docsize")
     shown = [
@@ -197,9 +244,13 @@ def search_index(
         )
         for result in results
     ]
-    exit_code = exits.DEGRADED_INDEX if degraded else 0
+    if run.skipped != [] or not run.current:
+        exit_code = exits.DEGRADED_INDEX
+    else:
+        exit_code = exits.NO_RESULTS if shown == [] else 0
     return Listing(
         settings.hostname,
+        index_identity(conn),
         header_verb,
         total_sessions,
         total_messages,
@@ -219,10 +270,10 @@ def tool_rows_flags(tools: ToolRows) -> list[str]:
             return ["--tools-only"]
 
 
-def remote_arguments(args: Arguments) -> list[str]:
+def remote_arguments(args: Arguments, without: Sequence[str]) -> list[str]:
     words: list[str] = []
     for flag, value in (
-        ("--project", args.project),
+        ("--project", None if args.project is None else from_home(args.project)),
         ("--days", args.days),
         ("--source", args.source),
     ):
@@ -233,13 +284,18 @@ def remote_arguments(args: Arguments) -> list[str]:
         str(args.limit),
         *tool_rows_flags(args.tools),
         *(["--reindex"] if args.reindex else []),
+        *(f"--without-copies-of={name}" for name in without),
         "--json",
     ]
     return words if args.query is None else [*words, "--", args.query]
 
 
-def search_on(host: str, args: Arguments, settings: Settings) -> Listing:
-    ran = run_on(host, remote_arguments(args), settings)
+def search_on(
+    host: str, args: Arguments, without: Sequence[str], settings: Settings
+) -> Listing:
+    ran = run_on(host, remote_arguments(args, without), settings)
+    if ran.exit_code == NO_SUCH_COMMAND:
+        raise HostError(f"recall isn't installed there ({'; '.join(ran.lines)})")
     if ran.exit_code == exits.BROKEN_INDEX:
         said, answer = ran.lines, None
     else:
@@ -247,7 +303,7 @@ def search_on(host: str, args: Arguments, settings: Settings) -> Listing:
     for line in said:
         print(f"{host}: {line}", file=sys.stderr)
     if answer is None:
-        return Listing(host, "Found", 0, 0, [], "", exits.BROKEN_INDEX)
+        return unreadable(host)
     try:
         return listing_from_json(answer, host)
     except HostError as error:
@@ -267,25 +323,71 @@ def combined_exit(listings: list[Listing], unsearched: int) -> int:
     return exits.NO_RESULTS
 
 
-def search_hosts(
-    hosts: Sequence[str], here: Listing, args: Arguments, settings: Settings
-) -> tuple[list[Listing], int]:
-    listings = [here]
-    unsearched = 0
+def answer_from(
+    host: str, args: Arguments, without: Sequence[str], settings: Settings
+) -> Listing | None:
+    try:
+        return search_on(host, args, without, settings)
+    except HostError as error:
+        print(
+            f"recall: could not search {host}, so its sessions are missing from these results: {error}",
+            file=sys.stderr,
+        )
+        return None
+
+
+def crowded_out(listing: Listing, limit: int, answered: Collection[str]) -> bool:
+    return len(listing.shown) >= limit and any(
+        each.copied_from in answered for each in listing.shown
+    )
+
+
+def search_elsewhere(
+    hosts: Sequence[str], args: Arguments, settings: Settings
+) -> dict[str, Listing]:
+    found: dict[str, Listing] = {}
     for host in hosts:
-        try:
-            listing = search_on(host, args, settings)
-        except HostError as error:
-            print(
-                f"recall: could not search {host}, so its sessions are missing from these results: {error}",
-                file=sys.stderr,
-            )
-            unsearched += 1
-            continue
-        if listing.host not in {seen.host for seen in listings}:
-            listings[0] = without_copies_of(listings[0], host)
-            listings.append(without_copies_of(listing, None))
-    return listings, unsearched
+        listing = answer_from(
+            host, args, [settings.hostname, *answering(found)], settings
+        )
+        if listing is not None:
+            found[host] = listing
+    answered = answering(found)
+    for host, listing in [*found.items()]:
+        others = [name for name in answered if name != host]
+        if crowded_out(listing, args.limit, others):
+            again = answer_from(host, args, [settings.hostname, *others], settings)
+            found[host] = listing if again is None else again
+    return found
+
+
+def answering(found: Mapping[str, Listing]) -> list[str]:
+    return [
+        host
+        for host, listing in found.items()
+        if listing.exit_code != exits.BROKEN_INDEX
+    ]
+
+
+def each_machine_once(listings: Iterable[Listing]) -> list[Listing]:
+    machines: dict[tuple[str, str], Listing] = {}
+    for listing in listings:
+        _ = machines.setdefault((listing.host, listing.index_id), listing)
+    return [*machines.values()]
+
+
+def search_everywhere(
+    hosts: Sequence[str], args: Arguments, settings: Settings
+) -> tuple[list[Listing], int]:
+    found = search_elsewhere(hosts, args, settings)
+    answered = answering(found)
+    here = search_here(args, answered, settings)
+    listings: list[Listing] = []
+    shown: set[str] = set()
+    for listing in each_machine_once([here, *found.values()]):
+        listings.append(without_copies(listing, answered, shown))
+        shown |= {each.result.session_id for each in listing.shown}
+    return listings, len(hosts) - len(found)
 
 
 def paths_json(settings: Settings) -> str:
@@ -318,16 +420,22 @@ def run(argv: Sequence[str] | None, settings: Settings) -> int:
     except HostError as error:
         print(f"recall: {error}", file=sys.stderr)
         return exits.USAGE
-    here = search_here(args, settings)
+    if args.query is not None and args.query != "":
+        try:
+            check_query(args.query)
+        except QueryError as error:
+            print(
+                f"recall: cannot search for {args.query}: {error}. Put double quotes around a word to search for it as it is.",
+                file=sys.stderr,
+            )
+            return exits.USAGE
     if args.json:
+        here = search_here(args, (), settings)
         print(listing_json(here))
         return here.exit_code
-    if hosts == []:
-        print_listing(here, settings.notes, labeled=False)
-        return here.exit_code
-    listings, unsearched = search_hosts(hosts, here, args, settings)
+    listings, unsearched = search_everywhere(hosts, args, settings)
     for listing in listings:
-        print_listing(listing, settings.notes, labeled=True)
+        print_listing(listing, settings.notes, labeled=hosts != [])
     return combined_exit(listings, unsearched)
 
 

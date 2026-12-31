@@ -9,14 +9,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, override
 from urllib.parse import quote
 
-from support import Corpus, settings_for
+from support import Corpus, claude_entry, run_with, settings_for
 
 from recall import exits
-from recall.read import SKIP_MARKERS, detect_format, iter_messages, read
+from recall.read import detect_format, iter_messages, read
 from recall.sources.claude import parse_claude_session
-from recall.sources.codex import CODEX_SKIP_MARKERS, parse_codex_session
-from recall.sources.grok import GROK_SKIP_MARKERS, parse_grok_session
-from recall.transcripts import OPENCODE_PATH_SEP
+from recall.sources.codex import parse_codex_session
+from recall.sources.grok import parse_grok_session
 
 if TYPE_CHECKING:
     from recall.values import JSONObject
@@ -49,11 +48,6 @@ class SharedWithTheIndexer(unittest.TestCase):
             "antigravity",
         )
 
-    def test_markers_are_applied_per_source_as_the_indexer_does(self) -> None:
-        self.assertEqual(SKIP_MARKERS["codex"], CODEX_SKIP_MARKERS)
-        self.assertEqual(SKIP_MARKERS["grok"], GROK_SKIP_MARKERS)
-        self.assertEqual(SKIP_MARKERS["claude"], ())
-
     def test_claude_prints_what_the_indexer_stored(self) -> None:
         entries: list[JSONObject] = [
             {
@@ -66,9 +60,9 @@ class SharedWithTheIndexer(unittest.TestCase):
             {"type": "assistant", "message": {"content": "the answer"}},
         ]
         path = self.write("proj/1111.jsonl", entries)
-        parsed = parse_claude_session(str(path), 0, [])
+        parsed = parse_claude_session(str(path), 0)
         printed = list(iter_messages(str(path)))
-        self.assertEqual(printed, parsed.messages if parsed is not None else None)
+        self.assertEqual(printed, parsed.messages)
         self.assertEqual(len(printed), 2)
 
     def test_claude_keeps_what_the_user_sent_mid_turn(self) -> None:
@@ -93,9 +87,9 @@ class SharedWithTheIndexer(unittest.TestCase):
             },
         ]
         path = self.write("proj/2222.jsonl", entries)
-        parsed = parse_claude_session(str(path), 0, [])
+        parsed = parse_claude_session(str(path), 0)
         printed = list(iter_messages(str(path)))
-        self.assertEqual(printed, parsed.messages if parsed is not None else None)
+        self.assertEqual(printed, parsed.messages)
         self.assertEqual(printed, [("user", "write a tagline"), ("user", "too wordy")])
 
     def test_codex_drops_the_same_injected_blocks(self) -> None:
@@ -125,9 +119,9 @@ class SharedWithTheIndexer(unittest.TestCase):
             },
         ]
         path = self.write("sessions/rollout-2026-01-01T00-00-00-abc.jsonl", entries)
-        parsed = parse_codex_session(str(path), 0, [])
+        parsed = parse_codex_session(str(path), 0)
         printed = list(iter_messages(str(path)))
-        self.assertEqual(printed, parsed.messages if parsed is not None else None)
+        self.assertEqual(printed, parsed.messages)
         self.assertEqual(printed, [("user", "a real question")])
 
     def test_grok_drops_the_same_injected_blocks(self) -> None:
@@ -142,9 +136,9 @@ class SharedWithTheIndexer(unittest.TestCase):
         with path.open("w", encoding="utf-8") as handle:
             for entry in entries:
                 handle.write(json.dumps(entry) + "\n")
-        parsed = parse_grok_session(str(path), 0, [])
+        parsed = parse_grok_session(str(path), 0)
         printed = list(iter_messages(str(path)))
-        self.assertEqual(printed, parsed.messages if parsed is not None else None)
+        self.assertEqual(printed, parsed.messages)
         self.assertEqual(printed, [("user", "a real question")])
 
 
@@ -186,21 +180,33 @@ class FormatDetection(unittest.TestCase):
 
 
 class MissingTranscript(unittest.TestCase):
-    def run_main(self, path: str) -> tuple[str, int]:
+    def read_after_deleting(self, path: Path | str, database: Path) -> tuple[str, int]:
+        settings = settings_for(self.corpus, self.corpus.root / "index.db")
+        _ = run_with(settings, "anything")
+        database.unlink()
         err = io.StringIO()
-        with tempfile.TemporaryDirectory() as folder, redirect_stderr(err):
-            settings = settings_for(Corpus(folder), Path(folder, "index.db"))
-            code = read([path], settings)
+        with redirect_stderr(err):
+            code = read([str(path)], settings)
         return err.getvalue(), code
 
+    corpus: Corpus
+
+    @override
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.corpus = Corpus(folder.name)
+
     def test_a_gone_file_exits_five_with_a_reason(self) -> None:
-        err, code = self.run_main("/nonexistent/folder/session.jsonl")
+        path = self.corpus.claude_session("gone", [claude_entry("a turn")])
+        err, code = self.read_after_deleting(path, path)
         self.assertEqual(code, exits.TRANSCRIPT_GONE)
         self.assertEqual(exits.TRANSCRIPT_GONE, 5)
-        self.assertIn("Transcript gone: /nonexistent/folder/session.jsonl", err)
+        self.assertIn(f"Transcript gone: {path}", err)
 
     def test_a_gone_opencode_database_exits_five(self) -> None:
-        _, code = self.run_main(f"/nonexistent/opencode.db{OPENCODE_PATH_SEP}ses_1")
+        path = self.corpus.opencode_session("ses_1", [("user", ["a turn"])])
+        _, code = self.read_after_deleting(path, self.corpus.opencode_db)
         self.assertEqual(code, exits.TRANSCRIPT_GONE)
 
 

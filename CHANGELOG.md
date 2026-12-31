@@ -20,6 +20,20 @@ scripts and settings from there.
 - The index has moved from `~/.recall.db` to `~/.local/share/recall/index.db`. Set `index`
   in the config file to keep using the old one.
 - recall follows `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `XDG_CONFIG_HOME` and `XDG_DATA_HOME`.
+- One damaged transcript no longer stops every search. recall skips the line or the file,
+  names it and exits 4.
+- A new file with the name of a deleted conversation no longer replaces it.
+- Parentheses work in a search. A search that can't be read exits 2, not 1.
+- `--days`, the order of the list and the date shown go by a session's last message, not its
+  first.
+- `--project` means that folder and what's inside it, so `api` no longer brings in `api-old`.
+- `--host` shows copies that another computer holds, and keeps this computer's copies when
+  the live search fails.
+- A search that had to wait too long for another recall, or met a folder it couldn't open,
+  exits 4.
+- Chinese, Japanese and Korean words are found inside a sentence.
+- Codex's archived sessions and Muse Code's subagents are searched.
+- The first run after upgrading rebuilds the index and reads every session again.
 - `mirror.py` stayed in my dotfiles. Copies of another computer's history can come from
   any tool that copies files, such as rsync.
 

@@ -1,13 +1,14 @@
 from __future__ import annotations
 
-import json
 import sqlite3
+from contextlib import closing
 from itertools import groupby
 
 from recall.messages import CONVERSATION_ROLES, Message, outcome_row, tool_call_row
-from recall.transcripts import ParsedSession, SessionMetadata, Skip, split_opencode_path
+from recall.transcripts import ParsedSession, SessionMetadata, split_opencode_path
 from recall.values import (
     JSONObject,
+    Span,
     SqlValue,
     fetch_all,
     fetch_one,
@@ -16,6 +17,7 @@ from recall.values import (
     parse_json,
     sql_int,
     sql_text,
+    widened,
 )
 
 
@@ -24,7 +26,7 @@ def opencode_json(data: SqlValue) -> JSONObject:
         return {}
     try:
         return json_object(parse_json(data))
-    except json.JSONDecodeError:
+    except ValueError:
         return {}
 
 
@@ -46,8 +48,7 @@ def opencode_tool_rows(part: JSONObject) -> list[Message]:
 
 
 def opencode_messages(db_path: str, session_id: str, *, tools: bool) -> list[Message]:
-    conn = sqlite3.connect(db_path)
-    try:
+    with closing(sqlite3.connect(db_path)) as conn:
         rows = fetch_all(
             conn,
             "SELECT m.id, m.data, p.data FROM message m "
@@ -56,8 +57,6 @@ def opencode_messages(db_path: str, session_id: str, *, tools: bool) -> list[Mes
             "ORDER BY m.time_created, m.id, p.time_created, p.id",
             (session_id,),
         )
-    finally:
-        conn.close()
 
     messages: list[Message] = []
     for _, message_rows in groupby(rows, key=lambda row: row[0]):
@@ -76,31 +75,24 @@ def opencode_messages(db_path: str, session_id: str, *, tools: bool) -> list[Mes
     return messages
 
 
-def parse_opencode_session(path: str, skipped: list[Skip]) -> ParsedSession | None:
+def parse_opencode_session(path: str) -> ParsedSession:
     db_path, session_id = split_opencode_path(path)
-
-    try:
-        conn = sqlite3.connect(db_path)
-        try:
-            row = fetch_one(
-                conn,
-                "SELECT directory, title, time_created FROM session WHERE id = ?",
-                (session_id,),
-            )
-        finally:
-            conn.close()
-        messages = opencode_messages(db_path, session_id, tools=True)
-        directory, title, time_created = ("", "", 0) if row is None else row
-        metadata = SessionMetadata(
-            session_id,
-            "opencode",
-            path,
-            "" if directory is None else sql_text(directory),
-            "" if title is None else sql_text(title),
-            sql_int(time_created),
+    with closing(sqlite3.connect(db_path)) as conn:
+        row = fetch_one(
+            conn,
+            "SELECT directory, title, time_created, time_updated "
+            "FROM session WHERE id = ?",
+            (session_id,),
         )
-    except sqlite3.Error as e:
-        skipped.append((path, str(e)))
-        return None
-
-    return ParsedSession(metadata, messages, 0)
+    directory, title, created, updated = ("", "", 0, 0) if row is None else row
+    metadata = SessionMetadata(
+        session_id,
+        "opencode",
+        path,
+        "" if directory is None else sql_text(directory),
+        "" if title is None else sql_text(title),
+        widened(Span(), sql_int(created), sql_int(updated)),
+    )
+    return ParsedSession(
+        metadata, opencode_messages(db_path, session_id, tools=True), 0
+    )

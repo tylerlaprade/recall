@@ -1,7 +1,7 @@
 # Settings
 
 recall needs no config file. To change something, write `~/.config/recall/config.toml`, or
-name another file in `RECALL_CONFIG`. A setting recall doesn't know is an error, so a typo
+put the full path of another file in `RECALL_CONFIG`. A setting recall doesn't know is an error, so a typo
 can't go unnoticed. `recall --paths` prints every place recall reads from and writes to.
 
 ```toml
@@ -23,7 +23,8 @@ always = true
 - `index`: the search index.
 - `gone`: where recall saves conversations whose transcripts were deleted.
 - `copies`: copies of other computers' histories, one folder for each computer, laid out
-  like its home folder.
+  like its home folder. A copy shows as `[claude on laptop]`. When `--host` reaches that
+  computer itself, its own results take the place of the copies.
 - `remote_shell`: how to run a command on another computer. recall replaces `{host}` with
   the name you gave to `--host`, and `{command}` with one shell command.
 - `[notes]`: folders of notes about sessions. A file named after a session's ID appears

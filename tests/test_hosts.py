@@ -14,7 +14,7 @@ from support import Corpus, Ran, claude_entry, claude_tool_use, run_with, settin
 from recall import exits
 from recall.cli import parse_arguments, remote_arguments
 from recall.listing import listing_from_json
-from recall.settings import Host, roots_under, this_hostname
+from recall.settings import Host, roots_under, settings_from, this_hostname
 
 if TYPE_CHECKING:
     from recall.settings import Settings
@@ -99,11 +99,11 @@ class OtherMachines(MachineCase):
         self.machine("laptop", "the distinctive word on the laptop")
         out, err, code = self.recall("distinctive", "--host", "laptop")
         self.assertEqual(code, 0, err)
-        self.assertIn("Found 1 sessions on this-machine (index:", out)
-        self.assertIn(f"Found 1 sessions on {this_hostname()} (index:", out)
+        self.assertIn("Found 1 session on this-machine (index:", out)
+        self.assertIn(f"Found 1 session on {this_hostname()} (index:", out)
         self.assertIn(f"[claude on {this_hostname()}]", out)
         self.assertIn("> the **distinctive** word on the laptop", out)
-        self.assertIn("laptop: Indexed 1 sessions", err)
+        self.assertIn("laptop: Indexed 1 session", err)
 
     def test_a_query_reaches_the_other_machine_exactly_as_typed(self) -> None:
         self.machine("laptop", "it's $5 & (beta); 100% | café `now`")
@@ -128,7 +128,7 @@ class OtherMachines(MachineCase):
         ):
             with self.subTest(argv=argv):
                 asked = parse_arguments([*argv, "--host", "laptop"])
-                received = parse_arguments(remote_arguments(asked))
+                received = parse_arguments(remote_arguments(asked, ()))
                 self.assertEqual(
                     vars(received), vars(asked) | {"host": None, "json": True}
                 )
@@ -136,7 +136,7 @@ class OtherMachines(MachineCase):
     def test_a_query_that_starts_with_a_dash_travels(self) -> None:
         asked = parse_arguments(["--host", "laptop", "--", "--limit"])
         self.assertEqual(asked.query, "--limit")
-        self.assertEqual(parse_arguments(remote_arguments(asked)).query, "--limit")
+        self.assertEqual(parse_arguments(remote_arguments(asked, ())).query, "--limit")
 
     def test_the_tool_call_filter_applies_on_the_other_machine(self) -> None:
         home = self.machine("laptop")
@@ -175,14 +175,14 @@ class OtherMachines(MachineCase):
         self.assertEqual(code, exits.DEGRADED_INDEX)
         self.assertIn("could not search nowhere, so its sessions are missing", err)
         self.assertIn("Could not resolve hostname nowhere", err)
-        self.assertIn("Found 1 sessions on this-machine", out)
+        self.assertIn("Found 1 session on this-machine", out)
 
     def test_a_machine_without_recall_makes_the_answer_partial(self) -> None:
         (self.machines / "bare").mkdir()
         _, err, code = self.recall("distinctive", "--host", "bare")
         self.assertEqual(code, exits.DEGRADED_INDEX)
         self.assertIn("could not search bare", err)
-        self.assertIn("recall", err.splitlines()[-1])
+        self.assertRegex(err, "could not search bare.*recall isn't installed there")
 
     def test_an_index_the_other_machine_cannot_read_leaves_the_answer_unknown(
         self,
@@ -203,10 +203,16 @@ class OtherMachines(MachineCase):
         self.assertIn(f"No matching sessions found on {this_hostname()}.", out)
 
     def test_this_machine_reached_again_through_a_host_is_shown_once(self) -> None:
+        home = self.machine("laptop", "the distinctive word")
+        self.settings = settings_from(home / "none", home, {})
+        out, _, _ = self.recall("distinctive", "--host", "laptop")
+        self.assertEqual(out.count("Found 1 session on"), 1)
+
+    def test_two_machines_of_the_same_name_are_both_shown(self) -> None:
         self.machine("laptop", "the distinctive word")
         self.settings = self.settings._replace(hostname=this_hostname())
         out, _, _ = self.recall("distinctive", "--host", "laptop")
-        self.assertEqual(out.count("Found 1 sessions on"), 1)
+        self.assertEqual(out.count("Found 1 session on"), 2)
 
     def test_whether_a_transcript_is_gone_is_the_other_machines_answer(self) -> None:
         home = self.machine("laptop", "the distinctive word")
@@ -242,7 +248,7 @@ class OtherMachines(MachineCase):
         out, _, code = self.recall("distinctive")
         self.assertEqual(code, 0)
         self.assertEqual(self.reached(), [])
-        self.assertIn("Found 1 sessions (index:", out)
+        self.assertIn("Found 1 session (index:", out)
 
     def test_an_always_searched_host_that_is_away_is_named(self) -> None:
         self.configure(Host("server", always=True))
@@ -288,6 +294,51 @@ class CopiesOfOtherMachines(MachineCase):
         self.assertEqual(code, 0)
         self.assertIn("[claude on laptop]", out)
         self.assertIn(THERE, out)
+
+    def test_a_copy_still_shows_when_its_machine_cannot_be_searched(self) -> None:
+        home = self.machine("laptop")
+        index = home / ".local" / "share" / "recall" / "index.db"
+        index.parent.mkdir(parents=True)
+        index.write_bytes(b"this is not a sqlite database")
+        out, _, code = self.recall("copy", "--host", "laptop")
+        self.assertEqual(code, exits.BROKEN_INDEX)
+        self.assertIn("[claude on laptop]", out)
+        out, _, code = self.recall("copy", "--host", "nowhere")
+        self.assertEqual(code, exits.DEGRADED_INDEX)
+        self.assertIn("[claude on laptop]", out)
+
+    def copy_held_by(self, home: Path, machine: str, *said: str) -> None:
+        copies = home / ".local" / "share" / "recall" / "hosts"
+        for number, text in enumerate(said):
+            self.corpus.write(
+                roots_under(copies / machine).claude
+                / "p"
+                / f"{machine}-{number}.jsonl",
+                [claude_entry(text)],
+            )
+
+    def test_a_copy_another_machine_holds_is_shown(self) -> None:
+        self.copy_held_by(self.machine("server"), "tablet", "zebrafish on the tablet")
+        out, _, code = self.recall("zebrafish", "--host", "server")
+        self.assertEqual(code, 0)
+        self.assertIn("[claude on tablet]", out)
+
+    def test_a_copy_another_machine_holds_of_a_sleeping_one_is_shown(self) -> None:
+        self.copy_held_by(self.machine("server"), "phone", "zebrafish on the phone")
+        out, err, code = self.recall("zebrafish", "--host", "server", "--host", "phone")
+        self.assertEqual(code, exits.DEGRADED_INDEX)
+        self.assertIn("could not search phone", err)
+        self.assertIn("[claude on phone]", out)
+
+    def test_copies_of_a_machine_that_answers_do_not_crowd_out_the_rest(self) -> None:
+        server = self.machine("server", "zebrafish of the server alone")
+        self.copy_held_by(server, "tablet", *(["zebrafish zebrafish"] * 3))
+        self.machine("tablet")
+        out, _, _ = self.recall(
+            "zebrafish", "--limit", "2", "--host", "server", "--host", "tablet"
+        )
+        self.assertIn("of the server alone", out)
+        self.assertNotIn("[claude on tablet]", out)
 
     def test_a_live_search_replaces_what_was_copied_from_that_machine(self) -> None:
         self.machine("laptop", "a distinctive turn from the machine itself")

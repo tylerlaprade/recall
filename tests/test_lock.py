@@ -103,8 +103,16 @@ class LockBehavior(unittest.TestCase):
         )
         self.run_main("findable")
         with lock_held_elsewhere(self.lock):
-            output = self.run_main("findable")
-        self.assertIn("Found 1 sessions", output)
+            out, err, code = run_cli(self.corpus, self.db, "findable")
+        self.assertIn("Found 1 session", out)
+        self.assertIn("Another recall is still indexing", err)
+        self.assertEqual(code, 4)
+
+    def test_a_waiter_without_an_index_yet_does_not_say_nothing_matched(self) -> None:
+        with lock_held_elsewhere(self.lock):
+            out, err, code = run_cli(self.corpus, self.db, "findable")
+        self.assertEqual((out, code), ("", 3))
+        self.assertIn("Another recall is building the first index", err)
 
     def test_a_waiter_that_gave_up_does_not_index(self) -> None:
         self.corpus.claude_session(

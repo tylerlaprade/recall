@@ -1,42 +1,53 @@
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import unquote
 
 from recall.messages import Message, tool_call_row, turn_message, turn_role
-from recall.transcripts import ParsedSession, SessionMetadata, Skip, iter_entries
+from recall.transcripts import ParsedSession, SessionMetadata, iter_entries
 from recall.values import (
     JSONObject,
     JSONValue,
+    Span,
     decoded,
     first_text,
     json_object,
     json_text,
     parse_iso_timestamp,
     parse_json,
+    widened,
 )
 
-GROK_SKIP_MARKERS = ("<user_info>", "<system-reminder>", "<git_status>")
+GROK_HARNESS_MARKERS = ("<user_info>", "<system-reminder>", "<git_status>")
+
+
+GROK_SUMMARY = "summary.json"
 
 
 class GrokSummary(NamedTuple):
     project: str
     slug: str
-    timestamp: int | None
+    span: Span
 
 
-NO_GROK_SUMMARY = GrokSummary("", "", None)
+NO_GROK_SUMMARY = GrokSummary("", "", Span())
+
+
+def grok_summary_mtime(session_dir: Path) -> float:
+    try:
+        return (session_dir / GROK_SUMMARY).stat().st_mtime
+    except OSError:
+        return 0.0
 
 
 def read_grok_summary(session_dir: Path) -> GrokSummary:
-    summary_path = session_dir / "summary.json"
+    summary_path = session_dir / GROK_SUMMARY
     if not summary_path.is_file():
         return NO_GROK_SUMMARY
     try:
         summary = parse_json(summary_path.read_text(encoding="utf-8", errors="replace"))
-    except OSError, json.JSONDecodeError:
+    except OSError, ValueError:
         return NO_GROK_SUMMARY
     if not isinstance(summary, dict):
         return NO_GROK_SUMMARY
@@ -47,7 +58,13 @@ def read_grok_summary(session_dir: Path) -> GrokSummary:
             json_text(summary.get("generated_title")),
             json_text(summary.get("session_summary")),
         ),
-        parse_iso_timestamp(summary.get("created_at")),
+        widened(
+            Span(),
+            *(
+                parse_iso_timestamp(summary.get(field))
+                for field in ("created_at", "updated_at", "last_active_at")
+            ),
+        ),
     )
 
 
@@ -58,6 +75,11 @@ def grok_turn(entry: JSONObject) -> tuple[str, JSONValue] | None:
     if role is None:
         return None
     return role, entry.get("content", "")
+
+
+def grok_message(entry: JSONObject) -> Message | None:
+    turn = grok_turn(entry)
+    return turn_message(*turn, GROK_HARNESS_MARKERS) if turn is not None else None
 
 
 GROK_BACKEND_RESULTS = {"sources"}
@@ -86,28 +108,19 @@ def grok_tool_rows(entry: JSONObject) -> list[Message]:
             return []
 
 
-def parse_grok_session(
-    path: str, start: int, skipped: list[Skip]
-) -> ParsedSession | None:
+def parse_grok_session(path: str, start: int) -> ParsedSession:
     session_dir = Path(path).parent
     summary = read_grok_summary(session_dir)
     project = first_text(summary.project, unquote(session_dir.parent.name))
     messages: list[Message] = []
     end_offset = start
 
-    try:
-        for entry, offset in iter_entries(path, start):
-            end_offset = offset
-            turn = grok_turn(entry)
-            message = (
-                turn_message(*turn, GROK_SKIP_MARKERS) if turn is not None else None
-            )
-            if message is not None:
-                messages.append(message)
-            messages.extend(grok_tool_rows(entry))
-    except OSError as e:
-        skipped.append((path, str(e)))
-        return None
+    for entry, offset in iter_entries(path, start):
+        end_offset = offset
+        message = grok_message(entry)
+        if message is not None:
+            messages.append(message)
+        messages.extend(grok_tool_rows(entry))
 
     metadata = SessionMetadata(
         session_dir.name,
@@ -115,6 +128,6 @@ def parse_grok_session(
         path,
         project,
         summary.slug,
-        0 if summary.timestamp is None else summary.timestamp,
+        summary.span,
     )
     return ParsedSession(metadata, messages, end_offset)
